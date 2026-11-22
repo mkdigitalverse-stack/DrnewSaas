@@ -1,0 +1,6 @@
+{
+  "name": "Cliniva",
+  "description": "Multi-tenant healthcare practice SaaS and doctor portfolio platform powered by Supabase.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
