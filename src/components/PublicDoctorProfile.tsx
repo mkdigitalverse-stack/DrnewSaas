@@ -10,14 +10,26 @@ import {
   ShieldCheck,
   Stethoscope,
 } from 'lucide-react';
+import { getSeededArticlesForTenant, getSeededDoctorBySlug } from '../data/directorySeed';
 import {
   DAYS_OF_WEEK,
   computeDailySlots,
   formatFee,
   formatTime12Hour,
 } from '../data/plans';
-import { fetchPublicDoctorBySlug, isSupabaseConfigured } from '../lib/supabase';
+import {
+  formatShortDate,
+  formatTokenNumber,
+  getCachedPublicClinicBySlug,
+  getTodayIsoDate,
+  getUpcomingDateForDay,
+  loadLocalArticles,
+  loadTenantAppointments,
+  loadTenantExtrasFromStorage,
+} from '../lib/clinicStore';
+import { fetchPublicDoctorBySlug, getApiHeaders, isSupabaseConfigured } from '../lib/supabase';
 import type {
+  AppointmentRecord,
   ClinicKnowledgeBaseExtras,
   DayOfWeek,
   DoctorArticle,
@@ -27,6 +39,7 @@ import type {
   Tenant,
 } from '../types/database';
 import { FrontDeskReceptionist } from './FrontDeskReceptionist';
+import { SlotBookingModal } from './SlotBookingModal';
 
 interface PublicDoctorProfileProps {
   slug: string;
@@ -34,6 +47,7 @@ interface PublicDoctorProfileProps {
   knowledgeBase: ClinicKnowledgeBaseExtras;
   isAuthenticatedOwner: boolean;
   onNavigateHome: () => void;
+  onOpenDirectory?: () => void;
 }
 
 export function PublicDoctorProfile({
@@ -42,6 +56,7 @@ export function PublicDoctorProfile({
   knowledgeBase,
   isAuthenticatedOwner,
   onNavigateHome,
+  onOpenDirectory,
 }: PublicDoctorProfileProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -54,6 +69,9 @@ export function PublicDoctorProfile({
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [publishedArticles, setPublishedArticles] = useState<DoctorArticle[]>([]);
   const [openArticleId, setOpenArticleId] = useState<string | null>(null);
+  const [appointments, setAppointments] = useState<AppointmentRecord[]>([]);
+  const [bookingSlot, setBookingSlot] = useState<string | null>(null);
+  const [recentBookingBanner, setRecentBookingBanner] = useState<AppointmentRecord | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -62,14 +80,59 @@ export function PublicDoctorProfile({
       setLoading(true);
       setError(null);
 
-      if (localPracticeBundle && localPracticeBundle.doctorProfile.public_slug === slug) {
+      let resolvedLocal: {
+        doctorProfile: DoctorProfile;
+        tenant: Tenant;
+        schedules: DoctorSchedule[];
+      } | null = null;
+
+      if (localPracticeBundle) {
+        if (localPracticeBundle.doctorProfile.public_slug === slug) {
+          resolvedLocal = {
+            doctorProfile: localPracticeBundle.doctorProfile,
+            tenant: localPracticeBundle.tenant,
+            schedules: localPracticeBundle.schedules,
+          };
+        } else if (localPracticeBundle.teamDoctors) {
+          const teamMatch = localPracticeBundle.teamDoctors.find(
+            (td) => td.profile.public_slug === slug
+          );
+          if (teamMatch) {
+            resolvedLocal = {
+              doctorProfile: teamMatch.profile,
+              tenant: localPracticeBundle.tenant,
+              schedules: teamMatch.schedules,
+            };
+          }
+        }
+      }
+
+      if (!resolvedLocal) {
+        const cached = getCachedPublicClinicBySlug(slug);
+        if (cached) {
+          resolvedLocal = {
+            doctorProfile: cached.doctorProfile,
+            tenant: cached.tenant,
+            schedules: cached.schedules,
+          };
+        }
+      }
+
+      if (!resolvedLocal) {
+        const seeded = getSeededDoctorBySlug(slug);
+        if (seeded) {
+          resolvedLocal = {
+            doctorProfile: seeded.doctorProfile,
+            tenant: seeded.tenant,
+            schedules: seeded.schedules,
+          };
+        }
+      }
+
+      if (resolvedLocal) {
         if (!active) return;
-        setRecord({
-          doctorProfile: localPracticeBundle.doctorProfile,
-          tenant: localPracticeBundle.tenant,
-          schedules: localPracticeBundle.schedules,
-        });
-        const firstActive = localPracticeBundle.schedules.find((s) => s.is_active);
+        setRecord(resolvedLocal);
+        const firstActive = resolvedLocal.schedules.find((s) => s.is_active);
         setSelectedDay(firstActive?.day_of_week ?? null);
         setLoading(false);
         return;
@@ -102,15 +165,14 @@ export function PublicDoctorProfile({
     };
   }, [slug, localPracticeBundle]);
 
+  // Load existing bookings for this tenant so already-booked slots are marked unavailable
   useEffect(() => {
     const tenantId = record?.tenant?.id;
     if (!tenantId) return;
     let active = true;
-    fetch(`/api/articles/${encodeURIComponent(tenantId)}?published=true`)
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!active || !data) return;
-        setPublishedArticles(data.articles ?? []);
+    loadTenantAppointments(tenantId)
+      .then((list) => {
+        if (active) setAppointments(list);
       })
       .catch(() => {
         // ignore
@@ -119,6 +181,63 @@ export function PublicDoctorProfile({
       active = false;
     };
   }, [record?.tenant?.id]);
+
+  // Merge strictly medically-approved (`status === 'published'`) articles from server, localStorage, and seeded guides
+  useEffect(() => {
+    const tenantId = record?.tenant?.id;
+    if (!tenantId) return;
+    let active = true;
+
+    const localPublished = loadLocalArticles(tenantId).filter((a) => a.status === 'published');
+    const seededPublished = getSeededArticlesForTenant(tenantId).filter(
+      (a) => a.status === 'published'
+    );
+
+    const mergeUnique = (lists: DoctorArticle[][]) => {
+      const seen = new Map<string, DoctorArticle>();
+      for (const list of lists) {
+        for (const item of list) {
+          if (item && item.status === 'published' && !seen.has(item.id)) {
+            seen.set(item.id, item);
+          }
+        }
+      }
+      return Array.from(seen.values());
+    };
+
+    setPublishedArticles(mergeUnique([localPublished, seededPublished]));
+
+    getApiHeaders()
+      .then((headers) =>
+        fetch(`/api/articles/${encodeURIComponent(tenantId)}?published=true`, { headers })
+      )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data) return;
+        const remote = ((data.articles as DoctorArticle[]) ?? []).filter(
+          (a) => a.status === 'published'
+        );
+        setPublishedArticles(mergeUnique([remote, localPublished, seededPublished]));
+      })
+      .catch(() => {
+        // ignore
+      });
+    return () => {
+      active = false;
+    };
+  }, [record?.tenant?.id]);
+
+  const effectiveKnowledgeBase = useMemo<ClinicKnowledgeBaseExtras>(() => {
+    if (!record) return knowledgeBase;
+    const storedExtras = loadTenantExtrasFromStorage(record.tenant.id);
+    if (record.tenant.knowledge_base) return record.tenant.knowledge_base;
+    if (storedExtras?.knowledgeBase) return storedExtras.knowledgeBase;
+    const seeded = getSeededDoctorBySlug(slug);
+    if (seeded?.knowledgeBase) return seeded.knowledgeBase;
+    return knowledgeBase;
+  }, [record, slug, knowledgeBase]);
+
+  const isReceptionistActive = record?.tenant.ai_receptionist_enabled !== false;
 
   const activeSchedules = useMemo(
     () => (record?.schedules ?? []).filter((s) => s.is_active),
@@ -130,6 +249,11 @@ export function PublicDoctorProfile({
     [activeSchedules, selectedDay]
   );
 
+  const selectedDateIso = useMemo(
+    () => (selectedSchedule ? getUpcomingDateForDay(selectedSchedule.day_of_week) : getTodayIsoDate()),
+    [selectedSchedule]
+  );
+
   const slotsForSelectedDay = useMemo(() => {
     if (!selectedSchedule) return [];
     return computeDailySlots(
@@ -138,6 +262,19 @@ export function PublicDoctorProfile({
       selectedSchedule.slot_duration_minutes
     );
   }, [selectedSchedule]);
+
+  const bookedSlotsForSelectedDate = useMemo(() => {
+    return new Set(
+      appointments
+        .filter(
+          (a) =>
+            a.appointment_date === selectedDateIso &&
+            a.status !== 'cancelled' &&
+            !a.is_walk_in
+        )
+        .map((a) => a.slot_time)
+    );
+  }, [appointments, selectedDateIso]);
 
   const handleCopyUrl = async () => {
     const shareUrl = `${window.location.origin}/doctor/${slug}`;
@@ -164,23 +301,34 @@ export function PublicDoctorProfile({
             <span>{isAuthenticatedOwner ? 'Back to Clinic Dashboard' : 'Cliniva Home'}</span>
           </button>
 
-          <button
-            type="button"
-            onClick={handleCopyUrl}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-          >
-            {copiedUrl ? (
-              <>
-                <Check className="w-3.5 h-3.5 text-teal-700" />
-                <span className="text-teal-800">Link Copied</span>
-              </>
-            ) : (
-              <>
-                <Copy className="w-3.5 h-3.5 text-slate-500" />
-                <span>Copy Profile Link</span>
-              </>
+          <div className="flex items-center gap-2 shrink-0">
+            {onOpenDirectory && (
+              <button
+                type="button"
+                onClick={onOpenDirectory}
+                className="px-3.5 py-2 text-xs font-medium text-teal-900 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+              >
+                Patient Directory
+              </button>
             )}
-          </button>
+            <button
+              type="button"
+              onClick={handleCopyUrl}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            >
+              {copiedUrl ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-teal-700" />
+                  <span className="text-teal-800">Link Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Copy Profile Link</span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </header>
 
@@ -295,14 +443,38 @@ export function PublicDoctorProfile({
                 </div>
               </section>
 
-              {/* Weekly Schedule & Available Slots */}
+              {/* Weekly Schedule & Interactive 30-Second Slot Booking */}
               <section className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8">
-                <div className="flex items-center gap-2 pb-4 border-b border-slate-100">
-                  <Calendar className="w-4 h-4 text-teal-700" />
-                  <h2 className="font-display text-lg font-semibold text-slate-900">
-                    Weekly Consultation Schedule
-                  </h2>
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-100">
+                  <div className="flex items-center gap-2">
+                    <Calendar className="w-4 h-4 text-teal-700" />
+                    <h2 className="font-display text-lg font-semibold text-slate-900">
+                      Book an Appointment Slot
+                    </h2>
+                  </div>
+                  <p className="text-xs text-slate-500">Tap any open time to reserve in 30 seconds</p>
                 </div>
+
+                {recentBookingBanner && (
+                  <div className="mt-4 px-4 py-3 rounded-xl bg-teal-50 border border-teal-200 flex flex-wrap items-center justify-between gap-2 text-xs text-teal-950">
+                    <span>
+                      Confirmed for <strong>{recentBookingBanner.patient_full_name}</strong> — Token{' '}
+                      <strong className="font-mono">
+                        {formatTokenNumber(recentBookingBanner.token_number)}
+                      </strong>{' '}
+                      ({recentBookingBanner.confirmation_code}) on{' '}
+                      {formatShortDate(recentBookingBanner.appointment_date)} at{' '}
+                      {formatTime12Hour(recentBookingBanner.slot_time)}.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setRecentBookingBanner(null)}
+                      className="text-teal-800 hover:underline font-medium cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
 
                 {activeSchedules.length === 0 ? (
                   <p className="mt-4 text-sm text-slate-500">
@@ -314,13 +486,15 @@ export function PublicDoctorProfile({
                       {DAYS_OF_WEEK.map((day) => {
                         const hasDay = activeSchedules.some((s) => s.day_of_week === day);
                         const isSelected = selectedSchedule?.day_of_week === day;
+                        const upcomingDate = getUpcomingDateForDay(day);
+                        const isToday = upcomingDate === getTodayIsoDate();
                         return (
                           <button
                             key={day}
                             type="button"
                             disabled={!hasDay}
                             onClick={() => setSelectedDay(day)}
-                            className={`px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                            className={`px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
                               isSelected
                                 ? 'bg-teal-700 text-white border-teal-700 cursor-pointer'
                                 : hasDay
@@ -328,7 +502,16 @@ export function PublicDoctorProfile({
                                   : 'bg-slate-50 text-slate-300 border-slate-100 cursor-not-allowed'
                             }`}
                           >
-                            {day.slice(0, 3)}
+                            <span>{day.slice(0, 3)}</span>
+                            {hasDay && (
+                              <span
+                                className={`ml-1.5 font-mono text-[10px] ${
+                                  isSelected ? 'text-teal-100' : 'text-slate-400'
+                                }`}
+                              >
+                                {isToday ? 'Today' : formatShortDate(upcomingDate)}
+                              </span>
+                            )}
                           </button>
                         );
                       })}
@@ -338,27 +521,42 @@ export function PublicDoctorProfile({
                       <div>
                         <div className="flex flex-wrap items-baseline justify-between gap-2 mb-4">
                           <p className="text-sm font-semibold text-slate-900">
-                            {selectedSchedule.day_of_week} ·{' '}
+                            {selectedSchedule.day_of_week}, {formatShortDate(selectedDateIso)} ·{' '}
                             <span className="font-mono text-xs font-normal text-slate-600 tabular-nums">
                               {formatTime12Hour(selectedSchedule.start_time)} –{' '}
                               {formatTime12Hour(selectedSchedule.end_time)}
                             </span>
                           </p>
                           <p className="font-mono text-xs text-slate-500 tabular-nums">
-                            {slotsForSelectedDay.length} slots (
-                            {selectedSchedule.slot_duration_minutes} min each)
+                            {slotsForSelectedDay.length - bookedSlotsForSelectedDate.size} of{' '}
+                            {slotsForSelectedDay.length} open ({selectedSchedule.slot_duration_minutes} min)
                           </p>
                         </div>
 
                         <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-2.5">
-                          {slotsForSelectedDay.map((slot) => (
-                            <div
-                              key={slot}
-                              className="py-2 px-2.5 text-center font-mono text-xs tabular-nums text-slate-700 bg-slate-50 border border-slate-200 rounded-lg"
-                            >
-                              {formatTime12Hour(slot)}
-                            </div>
-                          ))}
+                          {slotsForSelectedDay.map((slot) => {
+                            const isBooked = bookedSlotsForSelectedDate.has(slot);
+                            return (
+                              <button
+                                key={slot}
+                                type="button"
+                                disabled={isBooked}
+                                onClick={() => setBookingSlot(slot)}
+                                className={`py-2.5 px-2.5 text-center font-mono text-xs tabular-nums rounded-lg border transition-colors ${
+                                  isBooked
+                                    ? 'bg-slate-100 text-slate-400 border-slate-200 line-through cursor-not-allowed'
+                                    : 'bg-white text-slate-800 border-slate-200 hover:border-teal-600 hover:bg-teal-50 hover:text-teal-900 cursor-pointer'
+                                }`}
+                                title={
+                                  isBooked
+                                    ? 'This slot is already booked'
+                                    : `Book ${formatTime12Hour(slot)} on ${formatShortDate(selectedDateIso)}`
+                                }
+                              >
+                                {formatTime12Hour(slot)}
+                              </button>
+                            );
+                          })}
                         </div>
                       </div>
                     )}
@@ -474,17 +672,53 @@ export function PublicDoctorProfile({
 
             {/* Right 5 Columns: Live Virtual Front-Desk Receptionist */}
             <aside className="lg:col-span-5 lg:sticky lg:top-6">
-              <FrontDeskReceptionist
-                tenant={record.tenant}
-                doctorProfile={record.doctorProfile}
-                schedules={record.schedules}
-                knowledgeBase={knowledgeBase}
-                mode="visitor"
-              />
+              {isReceptionistActive ? (
+                <FrontDeskReceptionist
+                  tenant={record.tenant}
+                  doctorProfile={record.doctorProfile}
+                  schedules={record.schedules}
+                  knowledgeBase={effectiveKnowledgeBase}
+                  mode="visitor"
+                  onStateSynced={({ appointments: synced }) => {
+                    if (synced && synced.length > 0) {
+                      setAppointments(synced);
+                    }
+                  }}
+                />
+              ) : (
+                <div className="bg-white rounded-2xl border border-slate-200 p-6 space-y-3">
+                  <p className="font-display text-base font-semibold text-slate-900">
+                    Online Slot Booking Open
+                  </p>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    The automated front-desk chat is currently paused by {record.tenant.clinic_name}.
+                    Select any available consultation slot on the left to reserve your visit and
+                    receive an instant token number.
+                  </p>
+                </div>
+              )}
             </aside>
           </div>
         )}
       </main>
+
+      {record && selectedSchedule && bookingSlot && (
+        <SlotBookingModal
+          key={`${selectedDateIso}-${bookingSlot}`}
+          isOpen={Boolean(bookingSlot)}
+          tenant={record.tenant}
+          doctorProfile={record.doctorProfile}
+          appointmentDate={selectedDateIso}
+          dayOfWeek={selectedSchedule.day_of_week}
+          slotTime={bookingSlot}
+          slotDurationMinutes={selectedSchedule.slot_duration_minutes}
+          onClose={() => setBookingSlot(null)}
+          onBooked={(created, allAppointments) => {
+            setAppointments(allAppointments);
+            setRecentBookingBanner(created);
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -1,13 +1,17 @@
 import { GoogleGenAI, Type, type Content, type FunctionDeclaration } from '@google/genai';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import type { Request } from 'express';
 import crypto from 'crypto';
+import { extractSupabaseContext } from './supabaseContext.ts';
 import type {
   AppointmentRecord,
+  AppointmentStatus,
   ClinicKnowledgeBaseExtras,
   DayOfWeek,
   DoctorProfile,
   DoctorSchedule,
   HumanHandoffRecord,
+  PaymentMode,
   Tenant,
   ToolEventSummary,
 } from '../src/types/database.ts';
@@ -63,7 +67,253 @@ const DAY_NAMES: DayOfWeek[] = [
 const tenantAppointments = new Map<string, AppointmentRecord[]>();
 const tenantHandoffs = new Map<string, HumanHandoffRecord[]>();
 
-function getOptionalSupabaseClient(): SupabaseClient | null {
+export interface LiveQueueClinicMeta {
+  slug: string;
+  tenantId: string;
+  clinicName: string;
+  city: string;
+  doctorName: string;
+  qualifications: string;
+  specialty: string;
+}
+
+const slugClinicRegistry = new Map<string, LiveQueueClinicMeta>();
+
+export function registerClinicForLiveQueue(meta: LiveQueueClinicMeta): void {
+  if (!meta.slug || !meta.tenantId) return;
+  slugClinicRegistry.set(meta.slug.toLowerCase(), meta);
+}
+
+function getNextTokenNumber(existing: AppointmentRecord[], appointmentDate: string): number {
+  const maxToken = existing
+    .filter((a) => a.appointment_date === appointmentDate && a.status !== 'cancelled')
+    .reduce((max, a) => Math.max(max, Number(a.token_number) || 0), 0);
+  return maxToken + 1;
+}
+
+export async function upsertDirectAppointment(params: {
+  slug?: string;
+  clinicName?: string;
+  city?: string;
+  qualifications?: string;
+  specialty?: string;
+  appointment: AppointmentRecord;
+}, req?: Request): Promise<{ appointment: AppointmentRecord; appointments: AppointmentRecord[] }> {
+  const appt = params.appointment;
+  const tenantId = appt.tenant_id;
+
+  if (params.slug && params.clinicName) {
+    registerClinicForLiveQueue({
+      slug: params.slug,
+      tenantId,
+      clinicName: params.clinicName,
+      city: params.city ?? '',
+      doctorName: appt.doctor_name,
+      qualifications: params.qualifications ?? '',
+      specialty: params.specialty ?? '',
+    });
+  }
+
+  const state = await getTenantReceptionistState(tenantId, req);
+
+  if (!appt.is_walk_in) {
+    const duplicate = state.appointments.find(
+      (a) =>
+        a.id !== appt.id &&
+        a.confirmation_code !== appt.confirmation_code &&
+        a.appointment_date === appt.appointment_date &&
+        a.slot_time === appt.slot_time &&
+        a.status !== 'cancelled'
+    );
+    if (duplicate) {
+      throw new Error(
+        `Slot ${format12Hour(appt.slot_time)} on ${appt.appointment_date} is already booked.`
+      );
+    }
+  }
+
+  const existingById = state.appointments.find(
+    (a) => a.id === appt.id || a.confirmation_code === appt.confirmation_code
+  );
+  const resolvedToken =
+    existingById?.token_number ||
+    (appt.token_number && appt.token_number > 0
+      ? appt.token_number
+      : getNextTokenNumber(state.appointments, appt.appointment_date));
+
+  const saved: AppointmentRecord = {
+    ...appt,
+    token_number: resolvedToken,
+  };
+
+  const nextList = existingById
+    ? state.appointments.map((a) => (a.id === existingById.id ? saved : a))
+    : [saved, ...state.appointments];
+
+  tenantAppointments.set(tenantId, nextList);
+  return { appointment: saved, appointments: nextList };
+}
+
+export async function patchAppointmentRecord(
+  tenantId: string,
+  appointmentId: string,
+  patch: {
+    status?: AppointmentStatus;
+    receipt_number?: string | null;
+    payment_amount?: number | null;
+    payment_mode?: PaymentMode | null;
+    paid_at?: string | null;
+  },
+  req?: Request
+): Promise<{ appointment: AppointmentRecord | null; appointments: AppointmentRecord[] }> {
+  const state = await getTenantReceptionistState(tenantId, req);
+  let updatedRecord: AppointmentRecord | null = null;
+
+  const nextList = state.appointments.map((a) => {
+    if (a.id !== appointmentId) return a;
+    updatedRecord = {
+      ...a,
+      ...(patch.status ? { status: patch.status } : {}),
+      ...(patch.receipt_number !== undefined ? { receipt_number: patch.receipt_number } : {}),
+      ...(patch.payment_amount !== undefined ? { payment_amount: patch.payment_amount } : {}),
+      ...(patch.payment_mode !== undefined ? { payment_mode: patch.payment_mode } : {}),
+      ...(patch.paid_at !== undefined ? { paid_at: patch.paid_at } : {}),
+    };
+    return updatedRecord;
+  });
+
+  tenantAppointments.set(tenantId, nextList);
+
+  const sb = getOptionalSupabaseClient(req);
+  if (sb && isUuid(tenantId) && isUuid(appointmentId) && updatedRecord) {
+    await sb
+      .from('appointments')
+      .update(patch)
+      .eq('id', appointmentId)
+      .eq('tenant_id', tenantId);
+  }
+
+  return { appointment: updatedRecord, appointments: nextList };
+}
+
+function maskPatientName(fullName: string): string {
+  const parts = fullName.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'Patient';
+  if (parts.length === 1) return `${parts[0][0].toUpperCase()}.`;
+  return `${parts[0][0].toUpperCase()}. ${parts[parts.length - 1][0].toUpperCase()}.`;
+}
+
+export async function getPublicLiveQueueBySlug(slug: string, dateIso?: string, req?: Request): Promise<{
+  clinicName: string;
+  city: string;
+  doctorName: string;
+  qualifications: string;
+  specialty: string;
+  date: string;
+  nowServing: {
+    token_number: number;
+    initials: string;
+    slot_time: string;
+    visit_type: string;
+    is_walk_in: boolean;
+  } | null;
+  nextTokens: Array<{
+    token_number: number;
+    initials: string;
+    slot_time: string;
+    visit_type: string;
+    status: AppointmentStatus;
+    is_walk_in: boolean;
+  }>;
+  completedCount: number;
+  waitingCount: number;
+} | null> {
+  const normalizedSlug = slug.trim().toLowerCase();
+  let meta = slugClinicRegistry.get(normalizedSlug) ?? null;
+
+  const sb = getOptionalSupabaseClient(req);
+  if (!meta && sb) {
+    const { data: profile } = await sb
+      .from('doctor_profiles')
+      .select('id, tenant_id, full_name, qualifications, specialty, city, public_slug')
+      .eq('public_slug', slug)
+      .maybeSingle();
+
+    if (profile) {
+      const { data: tenant } = await sb
+        .from('tenants')
+        .select('id, clinic_name, city')
+        .eq('id', profile.tenant_id)
+        .maybeSingle();
+
+      if (tenant) {
+        meta = {
+          slug: profile.public_slug,
+          tenantId: tenant.id,
+          clinicName: tenant.clinic_name,
+          city: tenant.city,
+          doctorName: profile.full_name,
+          qualifications: profile.qualifications,
+          specialty: profile.specialty,
+        };
+        registerClinicForLiveQueue(meta);
+      }
+    }
+  }
+
+  if (!meta) return null;
+
+  const targetDate = dateIso && /^\d{4}-\d{2}-\d{2}$/.test(dateIso)
+    ? dateIso
+    : new Date().toISOString().slice(0, 10);
+
+  const state = await getTenantReceptionistState(meta.tenantId, req);
+  const todays = state.appointments
+    .filter((a) => a.appointment_date === targetDate && a.status !== 'cancelled')
+    .sort((a, b) => (a.token_number || 0) - (b.token_number || 0));
+
+  const checkedIn = todays.filter((a) => a.status === 'checked_in');
+  const waitingConfirmed = todays.filter(
+    (a) => a.status === 'confirmed' || a.status === 'rescheduled'
+  );
+  const completedCount = todays.filter((a) => a.status === 'completed').length;
+
+  const current = checkedIn[0] ?? null;
+  const upcomingPool = [...checkedIn.slice(1), ...waitingConfirmed];
+
+  return {
+    clinicName: meta.clinicName,
+    city: meta.city,
+    doctorName: meta.doctorName,
+    qualifications: meta.qualifications,
+    specialty: meta.specialty,
+    date: targetDate,
+    nowServing: current
+      ? {
+          token_number: current.token_number || 1,
+          initials: maskPatientName(current.patient_full_name),
+          slot_time: current.slot_time,
+          visit_type: current.visit_type,
+          is_walk_in: Boolean(current.is_walk_in),
+        }
+      : null,
+    nextTokens: upcomingPool.slice(0, 3).map((item) => ({
+      token_number: item.token_number || 1,
+      initials: maskPatientName(item.patient_full_name),
+      slot_time: item.slot_time,
+      visit_type: item.visit_type,
+      status: item.status,
+      is_walk_in: Boolean(item.is_walk_in),
+    })),
+    completedCount,
+    waitingCount: upcomingPool.length,
+  };
+}
+
+function getOptionalSupabaseClient(req?: Request): SupabaseClient | null {
+  const ctx = extractSupabaseContext(req);
+  if (ctx) return ctx.client;
+
   const url = (process.env.VITE_SUPABASE_URL ?? '').trim();
   const key = (process.env.VITE_SUPABASE_ANON_KEY ?? '').trim();
   if (!url || !key || url.includes('your-project-ref') || key.includes('your-supabase-anon-key')) {
@@ -166,11 +416,11 @@ function isUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 }
 
-export async function getTenantReceptionistState(tenantId: string): Promise<{
+export async function getTenantReceptionistState(tenantId: string, req?: Request): Promise<{
   appointments: AppointmentRecord[];
   handoffs: HumanHandoffRecord[];
 }> {
-  const sb = getOptionalSupabaseClient();
+  const sb = getOptionalSupabaseClient(req);
   if (sb && isUuid(tenantId)) {
     const [apptRes, handoffRes] = await Promise.all([
       sb
@@ -204,9 +454,10 @@ export async function getTenantReceptionistState(tenantId: string): Promise<{
 
 export async function resolveTenantHandoff(
   tenantId: string,
-  handoffId: string
+  handoffId: string,
+  req?: Request
 ): Promise<HumanHandoffRecord | null> {
-  const sb = getOptionalSupabaseClient();
+  const sb = getOptionalSupabaseClient(req);
   if (sb && isUuid(tenantId) && isUuid(handoffId)) {
     const { data, error } = await sb
       .from('human_handoffs')
@@ -436,11 +687,12 @@ async function executeToolCall(
   ctx: ReceptionistClinicContext,
   toolName: string,
   args: Record<string, unknown>,
-  toolEvents: ToolEventSummary[]
+  toolEvents: ToolEventSummary[],
+  req?: Request
 ): Promise<{ result: Record<string, unknown>; isEmergency: boolean }> {
   const tenantId = ctx.tenant.id;
-  const currentState = await getTenantReceptionistState(tenantId);
-  const sb = getOptionalSupabaseClient();
+  const currentState = await getTenantReceptionistState(tenantId, req);
+  const sb = getOptionalSupabaseClient(req);
 
   if (toolName === 'get_available_slots') {
     const date = String(args.date ?? '').trim();
@@ -591,11 +843,13 @@ async function executeToolCall(
       ctx.doctors[0];
 
     const confirmationCode = `CLV-${crypto.randomInt(1000, 9999)}`;
+    const nextTokenNumber = getNextTokenNumber(currentState.appointments, date);
     let created: AppointmentRecord = {
       id: crypto.randomUUID(),
       tenant_id: tenantId,
       doctor_profile_id: matchedDoctor?.id ?? null,
       confirmation_code: confirmationCode,
+      token_number: nextTokenNumber,
       doctor_name: matchedDoctor?.full_name ?? doctorName,
       visit_type: visitType,
       appointment_date: date,
@@ -603,6 +857,7 @@ async function executeToolCall(
       patient_full_name: patientName,
       patient_phone: normalizedPhone,
       status: 'confirmed',
+      is_walk_in: false,
       created_at: new Date().toISOString(),
     };
 
@@ -614,6 +869,7 @@ async function executeToolCall(
           doctor_profile_id:
             matchedDoctor?.id && isUuid(matchedDoctor.id) ? matchedDoctor.id : null,
           confirmation_code: confirmationCode,
+          token_number: nextTokenNumber,
           doctor_name: created.doctor_name,
           visit_type: created.visit_type,
           appointment_date: created.appointment_date,
@@ -621,12 +877,13 @@ async function executeToolCall(
           patient_full_name: created.patient_full_name,
           patient_phone: created.patient_phone,
           status: 'confirmed',
+          is_walk_in: false,
         })
         .select('*')
         .single();
 
       if (!error && data) {
-        created = data as AppointmentRecord;
+        created = { ...(data as AppointmentRecord), token_number: nextTokenNumber };
       }
     }
 
@@ -634,7 +891,7 @@ async function executeToolCall(
 
     toolEvents.push({
       name: 'create_appointment',
-      label: `Appointment ${created.confirmation_code}`,
+      label: `Token #${String(created.token_number).padStart(2, '0')} · ${created.confirmation_code}`,
       status: 'ok',
       detail: `${created.appointment_date} at ${format12Hour(created.slot_time)} · ${created.patient_full_name}`,
     });
@@ -643,6 +900,7 @@ async function executeToolCall(
       isEmergency: false,
       result: {
         status: 'confirmed',
+        token_number: created.token_number,
         confirmation_code: created.confirmation_code,
         doctor_name: created.doctor_name,
         visit_type: created.visit_type,
@@ -835,7 +1093,8 @@ async function executeToolCall(
 }
 
 export async function runReceptionistTurn(
-  request: ReceptionistChatRequest
+  request: ReceptionistChatRequest,
+  req?: Request
 ): Promise<ReceptionistChatResponse> {
   const ai = getGeminiClient();
   const systemInstruction = buildReceptionistSystemPrompt(request.clinicContext);
@@ -881,7 +1140,8 @@ export async function runReceptionistTurn(
         request.clinicContext,
         call.name ?? '',
         (call.args as Record<string, unknown>) ?? {},
-        toolEvents
+        toolEvents,
+        req
       );
       if (outcome.isEmergency) {
         isEmergency = true;
@@ -906,7 +1166,7 @@ export async function runReceptionistTurn(
       'I have logged your request with the clinic front desk. How else may I assist you with timings, fees, or scheduling?';
   }
 
-  const latestState = await getTenantReceptionistState(request.clinicContext.tenant.id);
+  const latestState = await getTenantReceptionistState(request.clinicContext.tenant.id, req);
 
   return {
     reply: finalReply,

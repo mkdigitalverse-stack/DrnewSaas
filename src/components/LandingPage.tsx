@@ -7,6 +7,7 @@ import { DatabaseSettingsButton } from './SupabaseSetupCard';
 
 interface LandingPageProps {
   onOpenAuth: (mode: 'signup' | 'login', plan?: PlanTier) => void;
+  onOpenDirectory: () => void;
   onOpenDatabaseSettings: () => void;
 }
 
@@ -96,7 +97,11 @@ const COMPARISON_ROWS: Array<{
   },
 ];
 
-export function LandingPage({ onOpenAuth, onOpenDatabaseSettings }: LandingPageProps) {
+export function LandingPage({
+  onOpenAuth,
+  onOpenDirectory,
+  onOpenDatabaseSettings,
+}: LandingPageProps) {
   const [currency, setCurrency] = useState<CurrencyCode>('INR');
 
   return (
@@ -112,7 +117,7 @@ export function LandingPage({ onOpenAuth, onOpenDatabaseSettings }: LandingPageP
             Cliniva
           </a>
 
-          {/* Zone 2: 4 Clean Single-Line Nav Links */}
+          {/* Zone 2: Clean Single-Line Nav Links */}
           <nav
             aria-label="Primary navigation"
             className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-600"
@@ -135,6 +140,13 @@ export function LandingPage({ onOpenAuth, onOpenDatabaseSettings }: LandingPageP
             >
               Comparison
             </a>
+            <button
+              type="button"
+              onClick={onOpenDirectory}
+              className="hover:text-slate-900 hover:underline underline-offset-4 decoration-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Directory
+            </button>
             <a
               href="#portfolio"
               className="hover:text-slate-900 hover:underline underline-offset-4 decoration-slate-300 transition-colors whitespace-nowrap shrink-0"
@@ -634,6 +646,13 @@ export function LandingPage({ onOpenAuth, onOpenDatabaseSettings }: LandingPageP
             <a href="#comparison" className="hover:text-slate-900 transition-colors">
               Comparison
             </a>
+            <button
+              type="button"
+              onClick={onOpenDirectory}
+              className="hover:text-slate-900 transition-colors cursor-pointer"
+            >
+              Patient Directory
+            </button>
             <button
               type="button"
               onClick={() => onOpenAuth('login')}

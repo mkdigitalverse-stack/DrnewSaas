@@ -1,10 +1,13 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import type { Request } from 'express';
 import crypto from 'crypto';
+import { extractSupabaseContext } from './supabaseContext.ts';
 import type {
   ArticleFaq,
   ArticleSection,
   ArticleWhenToSeeDoctor,
+  ArticleWorkflowStatus,
   ComplianceCheckResult,
   DoctorArticle,
   RegionComplianceProfile,
@@ -14,6 +17,7 @@ export interface GenerateArticleRequest {
   tenantId: string;
   doctorProfileId?: string;
   doctorName: string;
+  doctorSlug?: string;
   qualifications: string;
   specialty: string;
   city: string;
@@ -22,6 +26,9 @@ export interface GenerateArticleRequest {
   clinicalNotes?: string;
   audioBase64?: string;
   audioMimeType?: string;
+  authorSource?: 'doctor' | 'seo_assistant';
+  seoAssistantNotes?: string;
+  initialStatus?: ArticleWorkflowStatus;
 }
 
 const ALLOWED_AUDIO_MIME_TYPES = new Set([
@@ -42,7 +49,10 @@ const MAX_AUDIO_BYTES = 8 * 1024 * 1024; // 8 MB
 // In-memory store keyed by tenant_id (backs Local Walkthrough Mode & instant state sync)
 const tenantArticles = new Map<string, DoctorArticle[]>();
 
-function getOptionalSupabaseClient(): SupabaseClient | null {
+function getOptionalSupabaseClient(req?: Request): SupabaseClient | null {
+  const ctx = extractSupabaseContext(req);
+  if (ctx) return ctx.client;
+
   const url = (process.env.VITE_SUPABASE_URL ?? '').trim();
   const key = (process.env.VITE_SUPABASE_ANON_KEY ?? '').trim();
   if (!url || !key || url.includes('your-project-ref') || key.includes('your-supabase-anon-key')) {
@@ -236,9 +246,10 @@ export function evaluateArticleCompliance(article: {
 
 export async function listTenantArticles(
   tenantId: string,
-  publishedOnly = false
+  publishedOnly = false,
+  req?: Request
 ): Promise<DoctorArticle[]> {
-  const sb = getOptionalSupabaseClient();
+  const sb = getOptionalSupabaseClient(req);
   if (sb && isUuid(tenantId)) {
     let query = sb
       .from('doctor_articles')
@@ -268,16 +279,67 @@ export async function listTenantArticles(
   return publishedOnly ? local.filter((a) => a.status === 'published') : local;
 }
 
+export async function listAllPublishedPublicArticles(req?: Request): Promise<DoctorArticle[]> {
+  const collected: DoctorArticle[] = [];
+
+  const sb = getOptionalSupabaseClient(req);
+  if (sb) {
+    try {
+      const { data, error } = await sb
+        .from('doctor_articles')
+        .select('*')
+        .eq('status', 'published')
+        .order('created_at', { ascending: false })
+        .limit(60);
+
+      if (!error && Array.isArray(data)) {
+        for (const row of data as DoctorArticle[]) {
+          collected.push({
+            ...row,
+            compliance: evaluateArticleCompliance(row),
+          });
+        }
+      }
+    } catch {
+      // ignore if table not present
+    }
+  }
+
+  for (const list of tenantArticles.values()) {
+    for (const art of list) {
+      if (art.status === 'published' && !collected.some((c) => c.id === art.id)) {
+        collected.push(art);
+      }
+    }
+  }
+
+  return collected.sort((a, b) => b.created_at.localeCompare(a.created_at));
+}
+
 export async function updateArticlePublishStatus(
   tenantId: string,
   articleId: string,
-  status: 'draft' | 'published'
+  status: ArticleWorkflowStatus,
+  options?: { approvedBy?: string; seoAssistantNotes?: string },
+  req?: Request
 ): Promise<DoctorArticle | null> {
-  const sb = getOptionalSupabaseClient();
+  const approvalPatch =
+    status === 'published'
+      ? {
+          doctor_approved_at: new Date().toISOString(),
+          doctor_approved_by: options?.approvedBy || 'Verified Physician',
+        }
+      : {};
+  const notesPatch =
+    typeof options?.seoAssistantNotes === 'string'
+      ? { seo_assistant_notes: options.seoAssistantNotes.trim().slice(0, 600) }
+      : {};
+
+  const sb = getOptionalSupabaseClient(req);
   if (sb && isUuid(tenantId) && isUuid(articleId)) {
     const { data, error } = await sb
       .from('doctor_articles')
-      .update({ status })
+      .update({ status, ...approvalPatch, ...notesPatch })
       .eq('id', articleId)
       .eq('tenant_id', tenantId)
       .select('*')
@@ -295,19 +357,47 @@ export async function updateArticlePublishStatus(
       );
       return updated;
     }
+
+    // Fallback for pre-migration schemas that only have status in ('draft', 'published')
+    if (error && (status === 'draft' || status === 'published')) {
+      const retry = await sb
+        .from('doctor_articles')
+        .update({ status })
+        .eq('id', articleId)
+        .eq('tenant_id', tenantId)
+        .select('*')
+        .maybeSingle();
+      if (!retry.error && retry.data) {
+        const updated = {
+          ...(retry.data as DoctorArticle),
+          ...approvalPatch,
+          ...notesPatch,
+          compliance: evaluateArticleCompliance(retry.data as DoctorArticle),
+        };
+        const existing = tenantArticles.get(tenantId) ?? [];
+        tenantArticles.set(
+          tenantId,
+          existing.map((a) => (a.id === articleId ? updated : a))
+        );
+        return updated;
+      }
+    }
   }
 
   const existing = tenantArticles.get(tenantId) ?? [];
-  const next = existing.map((a) => (a.id === articleId ? { ...a, status } : a));
+  const next = existing.map((a) =>
+    a.id === articleId ? { ...a, status, ...approvalPatch, ...notesPatch } : a
+  );
   tenantArticles.set(tenantId, next);
   return next.find((a) => a.id === articleId) ?? null;
 }
 
 export async function deleteTenantArticle(
   tenantId: string,
-  articleId: string
+  articleId: string,
+  req?: Request
 ): Promise<boolean> {
-  const sb = getOptionalSupabaseClient();
+  const sb = getOptionalSupabaseClient(req);
   if (sb && isUuid(tenantId) && isUuid(articleId)) {
     await sb
       .from('doctor_articles')
@@ -324,8 +414,151 @@ export async function deleteTenantArticle(
   return true;
 }
 
+/**
+ * Prepares an Elite Human SEO Assistant draft (using Gemini when configured, or a structured
+ * compliant clinical editorial template fallback) and submits it straight to `awaiting_doctor_approval`.
+ */
+export async function createAssistantArticleDraft(params: {
+  tenantId: string;
+  doctorProfileId?: string;
+  doctorName: string;
+  doctorSlug?: string;
+  qualifications: string;
+  specialty: string;
+  city: string;
+  country: string;
+  regionComplianceProfile: RegionComplianceProfile;
+  topicTitle: string;
+  targetKeywords: string;
+  assistantNotes: string;
+}, req?: Request): Promise<{ article: DoctorArticle; articles: DoctorArticle[] }> {
+  const clinicalBrief = [
+    `Topic prepared by Human SEO Content Assistant: ${params.topicTitle}`,
+    `Target local search focus (${params.city}): ${params.targetKeywords}`,
+    `Editorial notes for ${params.doctorName}: ${params.assistantNotes}`,
+    `Write a clear, ethical, patient-friendly educational guide ready for ${params.doctorName} to medically review and approve.`,
+  ].join('\n');
+
+  try {
+    return await generateDoctorArticle({
+      tenantId: params.tenantId,
+      doctorProfileId: params.doctorProfileId,
+      doctorName: params.doctorName,
+      doctorSlug: params.doctorSlug,
+      qualifications: params.qualifications,
+      specialty: params.specialty,
+      city: params.city,
+      country: params.country,
+      regionComplianceProfile: params.regionComplianceProfile,
+      clinicalNotes: clinicalBrief,
+      authorSource: 'seo_assistant',
+      seoAssistantNotes: params.assistantNotes,
+      initialStatus: 'awaiting_doctor_approval',
+    }, req);
+  } catch {
+    // Graceful structured compliant editorial draft if GEMINI_API_KEY is unset in sandbox
+    const cleanTitle = params.topicTitle.trim();
+    const intro = `Patients visiting ${params.specialty} clinics in ${params.city} frequently ask clear, practical questions about ${cleanTitle.toLowerCase()}. This educational draft has been prepared by your SEO editorial assistant for ${params.doctorName} (${params.qualifications}) to review and verify before publishing.`;
+    const sections: ArticleSection[] = [
+      {
+        heading: `Understanding ${cleanTitle}`,
+        paragraphs: [
+          `Early awareness helps patients in ${params.city} recognize everyday triggers, track meaningful patterns before an appointment, and make informed lifestyle adjustments alongside clinical care.`,
+          `Focus keywords addressed neutrally in this draft: ${params.targetKeywords || `${params.specialty} care in ${params.city}`}.`,
+        ],
+        bullets: [
+          'Keep a brief 7-day symptom and daily habit log prior to your clinic visit.',
+          'Bring current prescriptions, lab reports, and imaging records for accurate continuity.',
+          'Avoid stopping prescribed medicines abruptly without discussing adjustments with your physician.',
+        ],
+      },
+      {
+        heading: `Practical Daily Steps for Patients in ${params.city}`,
+        paragraphs: [
+          `Sustainable routines—consistent sleep timing, balanced meals, hydration, and regular follow-up reviews—form the foundation of safe long-term ${params.specialty.toLowerCase()} management.`,
+          `During an in-clinic evaluation, ${params.doctorName} tailors diagnostic tests and follow-up intervals to your medical history rather than applying a one-size-fits-all plan.`,
+        ],
+      },
+    ];
+    const whenToSee: ArticleWhenToSeeDoctor = {
+      heading: 'When to See a Doctor',
+      summary: `Schedule an in-clinic consultation in ${params.city} if symptoms persist beyond two weeks, interfere with sleep or work, or steadily worsen. Seek emergency medical attention immediately for severe warning signs:`,
+      red_flags: [
+        'Sudden severe chest discomfort, shortness of breath at rest, or fainting',
+        'Rapidly worsening swelling, high persistent fever, or acute neurological symptoms',
+        'Unexpected adverse reactions after starting a new medication',
+      ],
+    };
+    const faqs: ArticleFaq[] = [
+      {
+        question: `What should I bring to a ${params.specialty} consultation in ${params.city}?`,
+        answer:
+          'Bring recent lab results, a list of all current medications or supplements, and notes on when symptoms started.',
+      },
+      {
+        question: 'Can educational articles replace an in-person clinical exam?',
+        answer:
+          'No. Online health guides provide general public-health education only; individualized diagnosis and treatment require a direct consultation.',
+      },
+      {
+        question: 'How frequently should routine follow-up visits be scheduled?',
+        answer:
+          'Follow-up intervals depend on your clinical stability, test results, and treatment goals agreed upon during your clinic visit.',
+      },
+    ];
+    const disclaimer =
+      'This educational health guide was drafted for general patient awareness and does not constitute medical advice, diagnosis, or a guaranteed outcome. Consult a qualified physician in person for individualized care.';
+
+    const wordCount = countArticleWords({
+      title: cleanTitle,
+      intro,
+      sections,
+      when_to_see_doctor: whenToSee,
+      faqs,
+      disclaimer,
+    });
+
+    const article: DoctorArticle = {
+      id: crypto.randomUUID(),
+      tenant_id: params.tenantId,
+      doctor_profile_id: params.doctorProfileId ?? null,
+      doctor_name: params.doctorName,
+      doctor_slug: params.doctorSlug ?? null,
+      specialty: params.specialty,
+      slug: slugifyTitle(cleanTitle),
+      title: cleanTitle,
+      meta_description: `Patient-friendly educational guide on ${cleanTitle} reviewed for ${params.city} residents by ${params.doctorName} (${params.specialty}).`.slice(
+        0,
+        160
+      ),
+      region_compliance_profile: params.regionComplianceProfile,
+      country: params.country,
+      city: params.city,
+      word_count: wordCount,
+      reading_time_minutes: Math.max(3, Math.round(wordCount / 200)),
+      transcript: null,
+      intro,
+      sections,
+      when_to_see_doctor: whenToSee,
+      faqs,
+      disclaimer,
+      status: 'awaiting_doctor_approval',
+      author_source: 'seo_assistant',
+      seo_assistant_notes: params.assistantNotes.trim(),
+      created_at: new Date().toISOString(),
+    };
+
+    article.compliance = evaluateArticleCompliance(article);
+    const existing = await listTenantArticles(params.tenantId, false, req);
+    const deduped = [article, ...existing.filter((a) => a.id !== article.id)];
+    tenantArticles.set(params.tenantId, deduped);
+    return { article, articles: deduped };
+  }
+}
+
 export async function generateDoctorArticle(
-  req: GenerateArticleRequest
+  req: GenerateArticleRequest,
+  reqObj?: Request
 ): Promise<{ article: DoctorArticle; articles: DoctorArticle[] }> {
   const ai = getGeminiClient();
 
@@ -505,6 +738,8 @@ export async function generateDoctorArticle(
     tenant_id: req.tenantId,
     doctor_profile_id: req.doctorProfileId ?? null,
     doctor_name: req.doctorName,
+    doctor_slug: req.doctorSlug ?? null,
+    specialty: req.specialty,
     slug: slugifyTitle(parsed.title),
     title: parsed.title,
     meta_description: parsed.meta_description,
@@ -523,36 +758,46 @@ export async function generateDoctorArticle(
     },
     faqs: parsed.faqs ?? [],
     disclaimer: parsed.disclaimer,
-    status: 'draft',
+    status: req.initialStatus ?? 'draft',
+    author_source: req.authorSource ?? 'doctor',
+    seo_assistant_notes: req.seoAssistantNotes ?? null,
     created_at: new Date().toISOString(),
   };
 
   article.compliance = evaluateArticleCompliance(article);
 
-  const sb = getOptionalSupabaseClient();
+  const sb = getOptionalSupabaseClient(reqObj);
   if (sb && isUuid(req.tenantId)) {
+    const baseInsert = {
+      tenant_id: req.tenantId,
+      doctor_profile_id:
+        req.doctorProfileId && isUuid(req.doctorProfileId) ? req.doctorProfileId : null,
+      doctor_name: article.doctor_name,
+      slug: article.slug,
+      title: article.title,
+      meta_description: article.meta_description,
+      region_compliance_profile: article.region_compliance_profile,
+      country: article.country,
+      city: article.city,
+      word_count: article.word_count,
+      reading_time_minutes: article.reading_time_minutes,
+      transcript: article.transcript,
+      intro: article.intro,
+      sections: article.sections,
+      when_to_see_doctor: article.when_to_see_doctor,
+      faqs: article.faqs,
+      disclaimer: article.disclaimer,
+      status: article.status,
+    };
+
     const { data, error } = await sb
       .from('doctor_articles')
       .insert({
-        tenant_id: req.tenantId,
-        doctor_profile_id:
-          req.doctorProfileId && isUuid(req.doctorProfileId) ? req.doctorProfileId : null,
-        doctor_name: article.doctor_name,
-        slug: article.slug,
-        title: article.title,
-        meta_description: article.meta_description,
-        region_compliance_profile: article.region_compliance_profile,
-        country: article.country,
-        city: article.city,
-        word_count: article.word_count,
-        reading_time_minutes: article.reading_time_minutes,
-        transcript: article.transcript,
-        intro: article.intro,
-        sections: article.sections,
-        when_to_see_doctor: article.when_to_see_doctor,
-        faqs: article.faqs,
-        disclaimer: article.disclaimer,
-        status: article.status,
+        ...baseInsert,
+        doctor_slug: article.doctor_slug,
+        specialty: article.specialty,
+        author_source: article.author_source,
+        seo_assistant_notes: article.seo_assistant_notes,
       })
       .select('*')
       .single();
@@ -562,10 +807,28 @@ export async function generateDoctorArticle(
         ...(data as DoctorArticle),
         compliance: evaluateArticleCompliance(data as DoctorArticle),
       };
+    } else if (error) {
+      // Graceful fallback for pre-migration schemas
+      const retry = await sb
+        .from('doctor_articles')
+        .insert({ ...baseInsert, status: 'draft' })
+        .select('*')
+        .single();
+      if (!retry.error && retry.data) {
+        article = {
+          ...(retry.data as DoctorArticle),
+          status: article.status,
+          doctor_slug: article.doctor_slug,
+          specialty: article.specialty,
+          author_source: article.author_source,
+          seo_assistant_notes: article.seo_assistant_notes,
+          compliance: evaluateArticleCompliance(retry.data as DoctorArticle),
+        };
+      }
     }
   }
 
-  const existing = await listTenantArticles(req.tenantId);
+  const existing = await listTenantArticles(req.tenantId, false, reqObj);
   const deduped = [article, ...existing.filter((a) => a.id !== article.id)];
   tenantArticles.set(req.tenantId, deduped);
 

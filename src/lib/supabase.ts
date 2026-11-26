@@ -1,13 +1,19 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { DAYS_OF_WEEK, generateDoctorSlug, getPlanById } from '../data/plans';
+import { loadTenantExtrasFromStorage, saveTenantExtrasToStorage } from './clinicStore';
 import type {
   ClinicCountry,
+  ClinicKnowledgeBaseExtras,
   DayTimingInput,
+  DirectoryDoctorEntry,
   DoctorProfile,
   DoctorSchedule,
   OnboardingFormInput,
   PlanTier,
   PracticeBundle,
+  StaffMember,
+  TeamDoctorFormInput,
+  TeamDoctorRecord,
   Tenant,
   TenantEntitlement,
 } from '../types/database';
@@ -129,6 +135,29 @@ function createSafeSupabaseClient(): SupabaseClient | null {
 export const supabase: SupabaseClient | null = createSafeSupabaseClient();
 export const isSupabaseConfigured = supabase !== null;
 
+export async function getApiHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (activeSupabaseUrl) {
+    headers['x-supabase-url'] = activeSupabaseUrl;
+  }
+  if (activeSupabaseAnonKey) {
+    headers['x-supabase-anon-key'] = activeSupabaseAnonKey;
+  }
+  if (supabase) {
+    try {
+      const { data } = await supabase.auth.getSession();
+      if (data.session?.access_token) {
+        headers['Authorization'] = `Bearer ${data.session.access_token}`;
+      }
+    } catch {
+      // ignore auth session errors
+    }
+  }
+  return headers;
+}
+
 function requireClient(): SupabaseClient {
   if (!supabase) {
     throw new Error(
@@ -168,7 +197,7 @@ export async function fetchUserPracticeBundle(userId: string): Promise<PracticeB
     return null;
   }
 
-  const [entitlementRes, profileRes] = await Promise.all([
+  const [entitlementRes, profilesRes] = await Promise.all([
     client
       .from('tenant_entitlements')
       .select('*')
@@ -179,19 +208,18 @@ export async function fetchUserPracticeBundle(userId: string): Promise<PracticeB
       .from('doctor_profiles')
       .select('*')
       .eq('tenant_id', tenant.id)
-      .order('created_at', { ascending: true })
-      .limit(1)
-      .maybeSingle(),
+      .order('created_at', { ascending: true }),
   ]);
 
   if (entitlementRes.error) {
     throw new Error(`Unable to load plan entitlements: ${entitlementRes.error.message}`);
   }
-  if (profileRes.error) {
-    throw new Error(`Unable to load doctor profile: ${profileRes.error.message}`);
+  if (profilesRes.error) {
+    throw new Error(`Unable to load doctor profiles: ${profilesRes.error.message}`);
   }
 
-  const doctorProfile = profileRes.data as DoctorProfile | null;
+  const allProfiles = (profilesRes.data as DoctorProfile[] | null) ?? [];
+  const doctorProfile = allProfiles[0] ?? null;
   if (!doctorProfile) {
     return null;
   }
@@ -209,17 +237,40 @@ export async function fetchUserPracticeBundle(userId: string): Promise<PracticeB
   const { data: scheduleRows, error: scheduleError } = await client
     .from('doctor_schedules')
     .select('*')
-    .eq('doctor_profile_id', doctorProfile.id);
+    .eq('tenant_id', tenant.id);
 
   if (scheduleError) {
     throw new Error(`Unable to load consultation schedules: ${scheduleError.message}`);
   }
 
+  const allSchedules = (scheduleRows as DoctorSchedule[]) ?? [];
+  const teamDoctors: TeamDoctorRecord[] = allProfiles.map((prof) => ({
+    profile: prof,
+    schedules: sortSchedulesByDay(allSchedules.filter((s) => s.doctor_profile_id === prof.id)),
+  }));
+
+  const storedExtras = loadTenantExtrasFromStorage(tenant.id);
+  const mergedTenant: Tenant = {
+    ...tenant,
+    custom_domain: tenant.custom_domain ?? storedExtras?.customDomain ?? null,
+    ai_receptionist_enabled:
+      typeof tenant.ai_receptionist_enabled === 'boolean'
+        ? tenant.ai_receptionist_enabled
+        : (storedExtras?.aiReceptionistEnabled ?? true),
+    knowledge_base: tenant.knowledge_base ?? storedExtras?.knowledgeBase ?? null,
+    staff_members:
+      Array.isArray(tenant.staff_members) && tenant.staff_members.length > 0
+        ? tenant.staff_members
+        : (storedExtras?.staffMembers ?? []),
+  };
+
   return {
-    tenant,
+    tenant: mergedTenant,
     entitlement,
     doctorProfile,
-    schedules: sortSchedulesByDay((scheduleRows as DoctorSchedule[]) ?? []),
+    schedules: teamDoctors[0]?.schedules ?? [],
+    teamDoctors,
+    staffMembers: mergedTenant.staff_members ?? [],
   };
 }
 
@@ -568,4 +619,181 @@ export async function fetchPublicDoctorBySlug(slug: string): Promise<{
     tenant: tenantRes.data as Tenant,
     schedules: sortSchedulesByDay((schedulesRes.data as DoctorSchedule[]) ?? []),
   };
+}
+
+/**
+ * Saves Clinic Knowledge Base, Custom Domain, AI Receptionist toggle, and Staff Members
+ * to `localStorage` and (when connected) Supabase `tenants` with graceful fallback if optional
+ * schema columns have not been migrated yet.
+ */
+export async function saveTenantSettingsExtras(
+  tenantId: string,
+  extras: {
+    knowledgeBase?: ClinicKnowledgeBaseExtras;
+    customDomain?: string | null;
+    aiReceptionistEnabled?: boolean;
+    staffMembers?: StaffMember[];
+  }
+): Promise<void> {
+  saveTenantExtrasToStorage(tenantId, extras);
+
+  if (!supabase) return;
+  const payload: Record<string, unknown> = {};
+  if (extras.knowledgeBase !== undefined) payload.knowledge_base = extras.knowledgeBase;
+  if (extras.customDomain !== undefined) payload.custom_domain = extras.customDomain || null;
+  if (extras.aiReceptionistEnabled !== undefined) {
+    payload.ai_receptionist_enabled = extras.aiReceptionistEnabled;
+  }
+  if (extras.staffMembers !== undefined) payload.staff_members = extras.staffMembers;
+
+  if (Object.keys(payload).length === 0) return;
+
+  try {
+    await supabase.from('tenants').update(payload).eq('id', tenantId);
+  } catch {
+    // Graceful fallback: localStorage already persisted the clinic settings
+  }
+}
+
+/**
+ * Adds an additional doctor profile + weekly schedules for Pro / Elite multi-doctor clinics.
+ */
+export async function createTeamDoctorInSupabase(
+  tenantId: string,
+  userId: string,
+  clinicCity: string,
+  clinicAddress: string,
+  input: TeamDoctorFormInput
+): Promise<TeamDoctorRecord> {
+  const client = requireClient();
+  const resolvedSlug = await resolveAvailableSlug(client, input.fullName);
+
+  const { data: profileData, error: profileError } = await client
+    .from('doctor_profiles')
+    .insert({
+      tenant_id: tenantId,
+      user_id: userId,
+      full_name: input.fullName.trim(),
+      public_slug: resolvedSlug,
+      qualifications: input.qualifications.trim(),
+      specialty: input.specialty.trim(),
+      medical_registration_number: input.medicalRegistrationNumber.trim(),
+      city: clinicCity.trim(),
+      clinic_address: clinicAddress.trim(),
+      consultation_fee: Number(input.consultationFee),
+      currency: input.currency,
+      short_bio: input.shortBio.trim(),
+      include_in_directory: input.includeInDirectory,
+    })
+    .select('*')
+    .single();
+
+  if (profileError || !profileData) {
+    throw new Error(profileError?.message ?? 'Unable to create additional doctor profile.');
+  }
+
+  const doctorProfile = profileData as DoctorProfile;
+  const schedules = await replaceDoctorSchedules(
+    tenantId,
+    doctorProfile.id,
+    input.weeklyTimings,
+    input.slotDurationMinutes
+  );
+
+  return { profile: doctorProfile, schedules };
+}
+
+/**
+ * Updates an existing team doctor's profile and weekly schedule in Supabase.
+ */
+export async function updateTeamDoctorInSupabase(
+  tenantId: string,
+  doctorProfileId: string,
+  clinicCity: string,
+  clinicAddress: string,
+  input: TeamDoctorFormInput
+): Promise<TeamDoctorRecord> {
+  const client = requireClient();
+
+  const { data: profileData, error: profileError } = await client
+    .from('doctor_profiles')
+    .update({
+      full_name: input.fullName.trim(),
+      qualifications: input.qualifications.trim(),
+      specialty: input.specialty.trim(),
+      medical_registration_number: input.medicalRegistrationNumber.trim(),
+      city: clinicCity.trim(),
+      clinic_address: clinicAddress.trim(),
+      consultation_fee: Number(input.consultationFee),
+      currency: input.currency,
+      short_bio: input.shortBio.trim(),
+      include_in_directory: input.includeInDirectory,
+    })
+    .eq('id', doctorProfileId)
+    .eq('tenant_id', tenantId)
+    .select('*')
+    .single();
+
+  if (profileError || !profileData) {
+    throw new Error(profileError?.message ?? 'Unable to update doctor profile.');
+  }
+
+  const schedules = await replaceDoctorSchedules(
+    tenantId,
+    doctorProfileId,
+    input.weeklyTimings,
+    input.slotDurationMinutes
+  );
+
+  return { profile: profileData as DoctorProfile, schedules };
+}
+
+/**
+ * Fetches all verified doctors opted into the public Patient Directory (`include_in_directory = true`).
+ */
+export async function fetchPublicDirectoryDoctors(): Promise<DirectoryDoctorEntry[]> {
+  if (!supabase) return [];
+
+  const { data: profiles, error: profilesError } = await supabase
+    .from('doctor_profiles')
+    .select('*')
+    .eq('include_in_directory', true)
+    .order('created_at', { ascending: false })
+    .limit(60);
+
+  if (profilesError || !profiles || profiles.length === 0) {
+    return [];
+  }
+
+  const typedProfiles = profiles as DoctorProfile[];
+  const tenantIds = Array.from(new Set(typedProfiles.map((p) => p.tenant_id)));
+  const doctorIds = typedProfiles.map((p) => p.id);
+
+  const [tenantsRes, schedulesRes] = await Promise.all([
+    supabase.from('tenants').select('*').in('id', tenantIds),
+    supabase
+      .from('doctor_schedules')
+      .select('*')
+      .in('doctor_profile_id', doctorIds)
+      .eq('is_active', true),
+  ]);
+
+  const tenantsById = new Map<string, Tenant>(
+    ((tenantsRes.data as Tenant[] | null) ?? []).map((t) => [t.id, t])
+  );
+  const schedulesAll = (schedulesRes.data as DoctorSchedule[] | null) ?? [];
+
+  const entries: DirectoryDoctorEntry[] = [];
+  for (const prof of typedProfiles) {
+    const tenant = tenantsById.get(prof.tenant_id);
+    if (!tenant) continue;
+    entries.push({
+      tenant,
+      doctorProfile: prof,
+      schedules: sortSchedulesByDay(schedulesAll.filter((s) => s.doctor_profile_id === prof.id)),
+      knowledgeBase: tenant.knowledge_base ?? undefined,
+    });
+  }
+
+  return entries;
 }

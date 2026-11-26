@@ -48,7 +48,13 @@ export const PLANS: PlanDefinition[] = [
     priceInr: 999,
     priceUsd: 49,
     maxDoctors: 1,
+    maxStaff: 0,
     articlesLimit: 2,
+    hasAiReceptionist: false,
+    hasLiveTv: false,
+    hasCustomDomain: false,
+    hasHumanSeoQueue: false,
+    hasSocialRepurposing: false,
     summary:
       'Launch a verified 1-page clinic website, structured slot booking, printable Desk QR Standee, and patient authority articles.',
     limits: {
@@ -71,7 +77,13 @@ export const PLANS: PlanDefinition[] = [
     priceInr: 1999,
     priceUsd: 99,
     maxDoctors: 1,
+    maxStaff: 1,
     articlesLimit: 4,
+    hasAiReceptionist: true,
+    hasLiveTv: false,
+    hasCustomDomain: false,
+    hasHumanSeoQueue: false,
+    hasSocialRepurposing: false,
     recommended: true,
     summary:
       'Add a 24/7 Web AI Receptionist, front-desk staff login, 1-click WhatsApp sharing, and automated Google Review growth.',
@@ -95,7 +107,13 @@ export const PLANS: PlanDefinition[] = [
     priceInr: 3499,
     priceUsd: 299,
     maxDoctors: 3,
+    maxStaff: 2,
     articlesLimit: 8,
+    hasAiReceptionist: true,
+    hasLiveTv: true,
+    hasCustomDomain: true,
+    hasHumanSeoQueue: false,
+    hasSocialRepurposing: false,
     summary:
       'Scale to 3 doctors with custom domain mapping, live Waiting-Room TV token display, and Voice-to-Article AI Co-Pilot.',
     limits: {
@@ -118,7 +136,13 @@ export const PLANS: PlanDefinition[] = [
     priceInr: 5999,
     priceUsd: 499,
     maxDoctors: 10,
+    maxStaff: 5,
     articlesLimit: 12,
+    hasAiReceptionist: true,
+    hasLiveTv: true,
+    hasCustomDomain: true,
+    hasHumanSeoQueue: true,
+    hasSocialRepurposing: true,
     summary:
       'Multi-branch practice hub with social repurposing, 12 monthly authority articles, and a dedicated human SEO content assistant.',
     limits: {

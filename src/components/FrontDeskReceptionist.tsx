@@ -18,6 +18,7 @@ import type {
   ReceptionistChatMessage,
   Tenant,
 } from '../types/database';
+import { getApiHeaders } from '../lib/supabase';
 
 interface FrontDeskReceptionistProps {
   tenant: Tenant;
@@ -102,7 +103,10 @@ export function FrontDeskReceptionist({
 
       const response = await fetch('/api/receptionist/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          ...(await getApiHeaders()),
+          'Content-Type': 'application/json',
+        },
         body: JSON.stringify({
           clinicContext: {
             tenant: {

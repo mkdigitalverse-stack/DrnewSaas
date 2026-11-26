@@ -13,6 +13,21 @@ export type DayOfWeek =
   | 'Saturday'
   | 'Sunday';
 
+export interface StaffMember {
+  id: string;
+  name: string;
+  email: string;
+  role: 'receptionist' | 'clinic_manager';
+  added_at: string;
+}
+
+export interface ClinicKnowledgeBaseExtras {
+  services: string[];
+  visitTypes: string[];
+  preVisitInstructions: string;
+  insuranceNotes: string;
+}
+
 export interface Tenant {
   id: string;
   owner_user_id: string;
@@ -21,6 +36,10 @@ export interface Tenant {
   clinic_address: string;
   country: ClinicCountry;
   google_review_url?: string | null;
+  custom_domain?: string | null;
+  ai_receptionist_enabled?: boolean | null;
+  knowledge_base?: ClinicKnowledgeBaseExtras | null;
+  staff_members?: StaffMember[] | null;
   created_at: string;
 }
 
@@ -64,11 +83,18 @@ export interface DoctorSchedule {
   created_at?: string;
 }
 
+export interface TeamDoctorRecord {
+  profile: DoctorProfile;
+  schedules: DoctorSchedule[];
+}
+
 export interface PracticeBundle {
   tenant: Tenant;
   entitlement: TenantEntitlement;
   doctorProfile: DoctorProfile;
   schedules: DoctorSchedule[];
+  teamDoctors?: TeamDoctorRecord[];
+  staffMembers?: StaffMember[];
 }
 
 export interface DayTimingInput {
@@ -97,6 +123,19 @@ export interface OnboardingFormInput {
   weeklyTimings: DayTimingInput[];
 }
 
+export interface TeamDoctorFormInput {
+  fullName: string;
+  qualifications: string;
+  specialty: string;
+  medicalRegistrationNumber: string;
+  consultationFee: number;
+  currency: CurrencyCode;
+  shortBio: string;
+  includeInDirectory: boolean;
+  slotDurationMinutes: number;
+  weeklyTimings: DayTimingInput[];
+}
+
 export interface PlanDefinition {
   id: PlanTier;
   name: string;
@@ -104,7 +143,13 @@ export interface PlanDefinition {
   priceInr: number;
   priceUsd: number;
   maxDoctors: number;
+  maxStaff: number;
   articlesLimit: number;
+  hasAiReceptionist: boolean;
+  hasLiveTv: boolean;
+  hasCustomDomain: boolean;
+  hasHumanSeoQueue: boolean;
+  hasSocialRepurposing: boolean;
   summary: string;
   recommended?: boolean;
   limits: {
@@ -116,25 +161,33 @@ export interface PlanDefinition {
   features: string[];
 }
 
-export interface ClinicKnowledgeBaseExtras {
-  services: string[];
-  visitTypes: string[];
-  preVisitInstructions: string;
-  insuranceNotes: string;
-}
+export type AppointmentStatus =
+  | 'confirmed'
+  | 'checked_in'
+  | 'completed'
+  | 'rescheduled'
+  | 'cancelled';
+
+export type PaymentMode = 'UPI' | 'Cash' | 'Card';
 
 export interface AppointmentRecord {
   id: string;
   tenant_id: string;
   doctor_profile_id?: string | null;
   confirmation_code: string;
+  token_number: number;
   doctor_name: string;
   visit_type: string;
   appointment_date: string;
   slot_time: string;
   patient_full_name: string;
   patient_phone: string;
-  status: 'confirmed' | 'rescheduled' | 'cancelled';
+  status: AppointmentStatus;
+  is_walk_in?: boolean;
+  receipt_number?: string | null;
+  payment_amount?: number | null;
+  payment_mode?: PaymentMode | null;
+  paid_at?: string | null;
   created_at: string;
 }
 
@@ -168,6 +221,8 @@ export interface ReceptionistChatMessage {
 
 export type RegionComplianceProfile = 'IN_NMC' | 'US_HIPAA_FTC' | 'GLOBAL';
 
+export type ArticleWorkflowStatus = 'draft' | 'awaiting_doctor_approval' | 'published';
+
 export interface ArticleSection {
   heading: string;
   paragraphs: string[];
@@ -199,6 +254,8 @@ export interface DoctorArticle {
   tenant_id: string;
   doctor_profile_id?: string | null;
   doctor_name: string;
+  doctor_slug?: string | null;
+  specialty?: string | null;
   slug: string;
   title: string;
   meta_description: string;
@@ -213,7 +270,19 @@ export interface DoctorArticle {
   when_to_see_doctor: ArticleWhenToSeeDoctor;
   faqs: ArticleFaq[];
   disclaimer: string;
-  status: 'draft' | 'published';
+  status: ArticleWorkflowStatus;
+  author_source?: 'doctor' | 'seo_assistant';
+  seo_assistant_notes?: string | null;
+  doctor_approved_at?: string | null;
+  doctor_approved_by?: string | null;
   compliance?: ComplianceCheckResult;
   created_at: string;
+}
+
+export interface DirectoryDoctorEntry {
+  tenant: Tenant;
+  doctorProfile: DoctorProfile;
+  schedules: DoctorSchedule[];
+  knowledgeBase?: ClinicKnowledgeBaseExtras;
+  isSeededSample?: boolean;
 }

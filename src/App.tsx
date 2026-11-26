@@ -4,7 +4,9 @@ import { Loader2, RefreshCw } from 'lucide-react';
 import { AuthModal } from './components/AuthModal';
 import { ClinicDashboard } from './components/ClinicDashboard';
 import { LandingPage } from './components/LandingPage';
+import { LiveQueueScreen } from './components/LiveQueueScreen';
 import { OnboardingWizard } from './components/OnboardingWizard';
+import { PatientDirectory } from './components/PatientDirectory';
 import { PublicDoctorProfile } from './components/PublicDoctorProfile';
 import {
   ConnectSupabaseScreen,
@@ -13,12 +15,24 @@ import {
 } from './components/SupabaseSetupCard';
 import { generateDoctorSlug, getPlanById } from './data/plans';
 import {
+  cachePublicClinicBundle,
+  clearPersistedWalkthroughState,
+  loadPersistedWalkthroughState,
+  loadTenantExtrasFromStorage,
+  normalizeCustomDomain,
+  savePersistedWalkthroughState,
+  syncClinicMetadataToServer,
+} from './lib/clinicStore';
+import {
   completeDoctorOnboarding,
+  createTeamDoctorInSupabase,
   fetchUserPracticeBundle,
   isSupabaseConfigured,
   replaceDoctorSchedules,
+  saveTenantSettingsExtras,
   supabase,
   updatePracticeProfile,
+  updateTeamDoctorInSupabase,
   updateTenantPlanTier,
 } from './lib/supabase';
 import type {
@@ -29,10 +43,17 @@ import type {
   OnboardingFormInput,
   PlanTier,
   PracticeBundle,
+  StaffMember,
+  TeamDoctorFormInput,
 } from './types/database';
 
 function extractDoctorSlugFromPath(pathname: string): string | null {
   const match = pathname.match(/^\/doctor\/([^/]+)\/?$/);
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
+function extractLiveQueueSlugFromPath(pathname: string): string | null {
+  const match = pathname.match(/^\/live-queue\/([^/]+)\/?$/);
   return match ? decodeURIComponent(match[1]) : null;
 }
 
@@ -57,13 +78,22 @@ export default function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [authInitialized, setAuthInitialized] = useState<boolean>(!isSupabaseConfigured);
 
-  // Local walkthrough fallback state (only used when VITE_SUPABASE_URL/ANON_KEY are unset)
-  const [previewUserEmail, setPreviewUserEmail] = useState<string | null>(null);
+  // Hydrate persisted Local Walkthrough state from localStorage so page reloads keep the session
+  const [initialWalkthrough] = useState(() =>
+    !isSupabaseConfigured ? loadPersistedWalkthroughState() : null
+  );
+
+  // Local walkthrough fallback state (only used when Supabase is not configured)
+  const [previewUserEmail, setPreviewUserEmail] = useState<string | null>(
+    () => initialWalkthrough?.previewUserEmail ?? null
+  );
 
   // Multi-Tenant Practice Bundle State
-  const [practiceBundle, setPracticeBundle] = useState<PracticeBundle | null>(null);
-  const [knowledgeBase, setKnowledgeBase] = useState<ClinicKnowledgeBaseExtras>(() =>
-    defaultKnowledgeBaseFor()
+  const [practiceBundle, setPracticeBundle] = useState<PracticeBundle | null>(
+    () => initialWalkthrough?.practiceBundle ?? null
+  );
+  const [knowledgeBase, setKnowledgeBase] = useState<ClinicKnowledgeBaseExtras>(
+    () => initialWalkthrough?.knowledgeBase ?? defaultKnowledgeBaseFor()
   );
   const [loadingPractice, setLoadingPractice] = useState<boolean>(false);
   const [practiceLoadError, setPracticeLoadError] = useState<string | null>(null);
@@ -73,7 +103,9 @@ export default function App() {
   const [authModalMode, setAuthModalMode] = useState<'signup' | 'login'>('signup');
   const [selectedPlanContext, setSelectedPlanContext] = useState<PlanTier | null>(null);
   const [dbSettingsOpen, setDbSettingsOpen] = useState(false);
-  const [dismissedSetupScreen, setDismissedSetupScreen] = useState(false);
+  const [dismissedSetupScreen, setDismissedSetupScreen] = useState<boolean>(() =>
+    Boolean(initialWalkthrough?.previewUserEmail)
+  );
 
   const isPreviewMode = !isSupabaseConfigured && Boolean(previewUserEmail);
   const isAuthenticated = Boolean(session || isPreviewMode);
@@ -135,7 +167,12 @@ export default function App() {
       const bundle = await fetchUserPracticeBundle(userId);
       setPracticeBundle(bundle);
       if (bundle) {
-        setKnowledgeBase(defaultKnowledgeBaseFor(bundle.doctorProfile.specialty));
+        const storedExtras = loadTenantExtrasFromStorage(bundle.tenant.id);
+        setKnowledgeBase(
+          bundle.tenant.knowledge_base ??
+            storedExtras?.knowledgeBase ??
+            defaultKnowledgeBaseFor(bundle.doctorProfile.specialty)
+        );
       }
     } catch (err) {
       setPracticeLoadError(
@@ -154,10 +191,35 @@ export default function App() {
     }
   }, [session?.user?.id, loadPracticeForUser]);
 
+  // Persist Local Walkthrough Mode state in localStorage so refreshes never lose the session
+  useEffect(() => {
+    if (!isSupabaseConfigured) {
+      if (previewUserEmail) {
+        savePersistedWalkthroughState({
+          previewUserEmail,
+          practiceBundle,
+          knowledgeBase,
+        });
+      }
+    }
+  }, [previewUserEmail, practiceBundle, knowledgeBase]);
+
+  // Register active clinic metadata on Express server & public clinic cache so /doctor/[slug], /directory, and /live-queue/[slug] work across tabs
+  useEffect(() => {
+    if (practiceBundle) {
+      cachePublicClinicBundle(practiceBundle, knowledgeBase);
+      void syncClinicMetadataToServer(practiceBundle);
+    }
+  }, [practiceBundle, knowledgeBase]);
+
   // Synchronize URL path for protected routes (/onboarding and /dashboard)
   useEffect(() => {
     const doctorSlug = extractDoctorSlugFromPath(pathname);
-    if (doctorSlug || !authInitialized || loadingPractice) return;
+    const liveQueueSlug = extractLiveQueueSlugFromPath(pathname);
+    const isDirectoryRoute = pathname === '/directory' || pathname === '/directory/';
+    if (doctorSlug || liveQueueSlug || isDirectoryRoute || !authInitialized || loadingPractice) {
+      return;
+    }
 
     if (isAuthenticated && !practiceLoadError) {
       if (practiceBundle && pathname !== '/dashboard') {
@@ -188,6 +250,7 @@ export default function App() {
     if (supabase && session) {
       await supabase.auth.signOut();
     }
+    clearPersistedWalkthroughState();
     setPreviewUserEmail(null);
     setPracticeBundle(null);
     setPracticeLoadError(null);
@@ -196,10 +259,28 @@ export default function App() {
 
   // Screen 2 -> Screen 3 Onboarding Submission (redirects to /dashboard)
   const handleCompleteOnboarding = async (input: OnboardingFormInput) => {
+    const initialKb = defaultKnowledgeBaseFor(input.specialty);
+
     if (session?.user?.id && isSupabaseConfigured) {
       const createdBundle = await completeDoctorOnboarding(session.user.id, input);
-      setPracticeBundle(createdBundle);
-      setKnowledgeBase(defaultKnowledgeBaseFor(createdBundle.doctorProfile.specialty));
+      const hydratedBundle: PracticeBundle = {
+        ...createdBundle,
+        tenant: {
+          ...createdBundle.tenant,
+          ai_receptionist_enabled: true,
+          knowledge_base: initialKb,
+          staff_members: [],
+        },
+        teamDoctors: [{ profile: createdBundle.doctorProfile, schedules: createdBundle.schedules }],
+        staffMembers: [],
+      };
+      setKnowledgeBase(initialKb);
+      setPracticeBundle(hydratedBundle);
+      await saveTenantSettingsExtras(createdBundle.tenant.id, {
+        knowledgeBase: initialKb,
+        aiReceptionistEnabled: true,
+        staffMembers: [],
+      });
       navigate('/dashboard');
       return;
     }
@@ -211,7 +292,43 @@ export default function App() {
     const resolvedSlug =
       generateDoctorSlug(input.publicSlug || input.doctorFullName) || 'dr-arjun-sharma';
 
-    setKnowledgeBase(defaultKnowledgeBaseFor(input.specialty));
+    const localProfile = {
+      id: doctorProfileId,
+      tenant_id: tenantId,
+      user_id: 'local-preview-user',
+      full_name: input.doctorFullName,
+      public_slug: resolvedSlug,
+      qualifications: input.qualifications,
+      specialty: input.specialty,
+      medical_registration_number: input.medicalRegistrationNumber,
+      city: input.city,
+      clinic_address: input.clinicAddress,
+      consultation_fee: input.consultationFee,
+      currency: input.currency,
+      short_bio: input.shortBio,
+      include_in_directory: input.includeInDirectory,
+      created_at: nowIso,
+    };
+
+    const localSchedules = input.weeklyTimings
+      .filter((d) => d.is_active)
+      .map((d, index) => ({
+        id: `local-sched-${index}-${Date.now()}`,
+        tenant_id: tenantId,
+        doctor_profile_id: doctorProfileId,
+        day_of_week: d.day_of_week,
+        start_time: d.start_time,
+        end_time: d.end_time,
+        slot_duration_minutes: input.slotDurationMinutes,
+        is_active: true,
+      }));
+
+    setKnowledgeBase(initialKb);
+    await saveTenantSettingsExtras(tenantId, {
+      knowledgeBase: initialKb,
+      aiReceptionistEnabled: true,
+      staffMembers: [],
+    });
     setPracticeBundle({
       tenant: {
         id: tenantId,
@@ -221,6 +338,10 @@ export default function App() {
         clinic_address: input.clinicAddress,
         country: input.country,
         google_review_url: input.googleReviewUrl || null,
+        custom_domain: null,
+        ai_receptionist_enabled: true,
+        knowledge_base: initialKb,
+        staff_members: [],
         created_at: nowIso,
       },
       entitlement: {
@@ -232,35 +353,10 @@ export default function App() {
         status: 'active',
         created_at: nowIso,
       },
-      doctorProfile: {
-        id: doctorProfileId,
-        tenant_id: tenantId,
-        user_id: 'local-preview-user',
-        full_name: input.doctorFullName,
-        public_slug: resolvedSlug,
-        qualifications: input.qualifications,
-        specialty: input.specialty,
-        medical_registration_number: input.medicalRegistrationNumber,
-        city: input.city,
-        clinic_address: input.clinicAddress,
-        consultation_fee: input.consultationFee,
-        currency: input.currency,
-        short_bio: input.shortBio,
-        include_in_directory: input.includeInDirectory,
-        created_at: nowIso,
-      },
-      schedules: input.weeklyTimings
-        .filter((d) => d.is_active)
-        .map((d, index) => ({
-          id: `local-sched-${index}-${Date.now()}`,
-          tenant_id: tenantId,
-          doctor_profile_id: doctorProfileId,
-          day_of_week: d.day_of_week,
-          start_time: d.start_time,
-          end_time: d.end_time,
-          slot_duration_minutes: input.slotDurationMinutes,
-          is_active: true,
-        })),
+      doctorProfile: localProfile,
+      schedules: localSchedules,
+      teamDoctors: [{ profile: localProfile, schedules: localSchedules }],
+      staffMembers: [],
     });
     navigate('/dashboard');
   };
@@ -368,6 +464,239 @@ export default function App() {
     );
   };
 
+  const handleUpdateKnowledgeBase = async (nextKb: ClinicKnowledgeBaseExtras) => {
+    setKnowledgeBase(nextKb);
+    if (!practiceBundle) return;
+    await saveTenantSettingsExtras(practiceBundle.tenant.id, { knowledgeBase: nextKb });
+    setPracticeBundle((prev) =>
+      prev
+        ? {
+            ...prev,
+            tenant: {
+              ...prev.tenant,
+              knowledge_base: nextKb,
+            },
+          }
+        : null
+    );
+  };
+
+  const handleUpdateCustomDomain = async (domain: string) => {
+    if (!practiceBundle) return;
+    const cleaned = normalizeCustomDomain(domain);
+    await saveTenantSettingsExtras(practiceBundle.tenant.id, {
+      customDomain: cleaned || null,
+    });
+    setPracticeBundle((prev) =>
+      prev
+        ? {
+            ...prev,
+            tenant: {
+              ...prev.tenant,
+              custom_domain: cleaned || null,
+            },
+          }
+        : null
+    );
+  };
+
+  const handleToggleAiReceptionist = async (enabled: boolean) => {
+    if (!practiceBundle) return;
+    await saveTenantSettingsExtras(practiceBundle.tenant.id, {
+      aiReceptionistEnabled: enabled,
+    });
+    setPracticeBundle((prev) =>
+      prev
+        ? {
+            ...prev,
+            tenant: {
+              ...prev.tenant,
+              ai_receptionist_enabled: enabled,
+            },
+          }
+        : null
+    );
+  };
+
+  const handleAddTeamDoctor = async (input: TeamDoctorFormInput) => {
+    if (!practiceBundle) return;
+
+    if (session?.user?.id && isSupabaseConfigured) {
+      const created = await createTeamDoctorInSupabase(
+        practiceBundle.tenant.id,
+        session.user.id,
+        practiceBundle.tenant.city,
+        practiceBundle.tenant.clinic_address,
+        input
+      );
+      setPracticeBundle((prev) => {
+        if (!prev) return null;
+        const currentTeam =
+          prev.teamDoctors && prev.teamDoctors.length > 0
+            ? prev.teamDoctors
+            : [{ profile: prev.doctorProfile, schedules: prev.schedules }];
+        return {
+          ...prev,
+          teamDoctors: [...currentTeam, created],
+        };
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const newDocId = `local-doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const existingSlugs = new Set(
+      (practiceBundle.teamDoctors ?? [{ profile: practiceBundle.doctorProfile, schedules: [] }]).map(
+        (d) => d.profile.public_slug.toLowerCase()
+      )
+    );
+    const baseSlug = generateDoctorSlug(input.fullName) || `dr-team-${Date.now().toString(36).slice(-4)}`;
+    let uniqueSlug = baseSlug;
+    let suffix = 2;
+    while (existingSlugs.has(uniqueSlug.toLowerCase())) {
+      uniqueSlug = `${baseSlug}-${suffix}`;
+      suffix += 1;
+    }
+
+    const newProfile = {
+      id: newDocId,
+      tenant_id: practiceBundle.tenant.id,
+      user_id: practiceBundle.tenant.owner_user_id,
+      full_name: input.fullName.trim(),
+      public_slug: uniqueSlug,
+      qualifications: input.qualifications.trim(),
+      specialty: input.specialty.trim(),
+      medical_registration_number: input.medicalRegistrationNumber.trim(),
+      city: practiceBundle.tenant.city,
+      clinic_address: practiceBundle.tenant.clinic_address,
+      consultation_fee: Number(input.consultationFee),
+      currency: input.currency,
+      short_bio: input.shortBio.trim(),
+      include_in_directory: input.includeInDirectory,
+      created_at: nowIso,
+    };
+
+    const newSchedules = input.weeklyTimings
+      .filter((d) => d.is_active)
+      .map((d, idx) => ({
+        id: `local-sched-${newDocId}-${idx}`,
+        tenant_id: practiceBundle.tenant.id,
+        doctor_profile_id: newDocId,
+        day_of_week: d.day_of_week,
+        start_time: d.start_time,
+        end_time: d.end_time,
+        slot_duration_minutes: input.slotDurationMinutes,
+        is_active: true,
+      }));
+
+    setPracticeBundle((prev) => {
+      if (!prev) return null;
+      const currentTeam =
+        prev.teamDoctors && prev.teamDoctors.length > 0
+          ? prev.teamDoctors
+          : [{ profile: prev.doctorProfile, schedules: prev.schedules }];
+      return {
+        ...prev,
+        teamDoctors: [...currentTeam, { profile: newProfile, schedules: newSchedules }],
+      };
+    });
+  };
+
+  const handleUpdateTeamDoctor = async (
+    doctorProfileId: string,
+    input: TeamDoctorFormInput
+  ) => {
+    if (!practiceBundle) return;
+
+    if (session?.user?.id && isSupabaseConfigured) {
+      const updated = await updateTeamDoctorInSupabase(
+        practiceBundle.tenant.id,
+        doctorProfileId,
+        practiceBundle.tenant.city,
+        practiceBundle.tenant.clinic_address,
+        input
+      );
+      setPracticeBundle((prev) => {
+        if (!prev) return null;
+        const currentTeam =
+          prev.teamDoctors && prev.teamDoctors.length > 0
+            ? prev.teamDoctors
+            : [{ profile: prev.doctorProfile, schedules: prev.schedules }];
+        const nextTeam = currentTeam.map((item) =>
+          item.profile.id === doctorProfileId ? updated : item
+        );
+        const isPrimary = prev.doctorProfile.id === doctorProfileId;
+        return {
+          ...prev,
+          doctorProfile: isPrimary ? updated.profile : prev.doctorProfile,
+          schedules: isPrimary ? updated.schedules : prev.schedules,
+          teamDoctors: nextTeam,
+        };
+      });
+      return;
+    }
+
+    setPracticeBundle((prev) => {
+      if (!prev) return null;
+      const currentTeam =
+        prev.teamDoctors && prev.teamDoctors.length > 0
+          ? prev.teamDoctors
+          : [{ profile: prev.doctorProfile, schedules: prev.schedules }];
+      const nextTeam = currentTeam.map((item) => {
+        if (item.profile.id !== doctorProfileId) return item;
+        const nextProfile = {
+          ...item.profile,
+          full_name: input.fullName.trim(),
+          qualifications: input.qualifications.trim(),
+          specialty: input.specialty.trim(),
+          medical_registration_number: input.medicalRegistrationNumber.trim(),
+          consultation_fee: Number(input.consultationFee),
+          currency: input.currency,
+          short_bio: input.shortBio.trim(),
+          include_in_directory: input.includeInDirectory,
+        };
+        const nextSchedules = input.weeklyTimings
+          .filter((d) => d.is_active)
+          .map((d, idx) => ({
+            id: `local-sched-${doctorProfileId}-${idx}-${Date.now()}`,
+            tenant_id: prev.tenant.id,
+            doctor_profile_id: doctorProfileId,
+            day_of_week: d.day_of_week,
+            start_time: d.start_time,
+            end_time: d.end_time,
+            slot_duration_minutes: input.slotDurationMinutes,
+            is_active: true,
+          }));
+        return { profile: nextProfile, schedules: nextSchedules };
+      });
+
+      const primaryRecord = nextTeam.find((d) => d.profile.id === prev.doctorProfile.id);
+      return {
+        ...prev,
+        doctorProfile: primaryRecord ? primaryRecord.profile : prev.doctorProfile,
+        schedules: primaryRecord ? primaryRecord.schedules : prev.schedules,
+        teamDoctors: nextTeam,
+      };
+    });
+  };
+
+  const handleUpdateStaffMembers = async (nextStaff: StaffMember[]) => {
+    if (!practiceBundle) return;
+    await saveTenantSettingsExtras(practiceBundle.tenant.id, { staffMembers: nextStaff });
+    setPracticeBundle((prev) =>
+      prev
+        ? {
+            ...prev,
+            staffMembers: nextStaff,
+            tenant: {
+              ...prev.tenant,
+              staff_members: nextStaff,
+            },
+          }
+        : null
+    );
+  };
+
   const handleUpdatePlanTier = async (tier: PlanTier) => {
     if (!practiceBundle) return;
     const plan = getPlanById(tier);
@@ -398,11 +727,51 @@ export default function App() {
     <DatabaseSettingsModal isOpen={dbSettingsOpen} onClose={() => setDbSettingsOpen(false)} />
   );
 
-  // Route 1: Public Doctor Profile (`/doctor/[public_slug]`)
+  // Route 1A: Public Patient Directory (`/directory`)
+  if (pathname === '/directory' || pathname === '/directory/') {
+    return (
+      <>
+        <PatientDirectory
+          localPracticeBundle={practiceBundle}
+          isAuthenticated={isAuthenticated}
+          onOpenDoctorProfile={(slug) => navigate(`/doctor/${slug}`)}
+          onNavigateHome={() => navigate('/')}
+          onOpenDashboard={() => navigate('/dashboard')}
+          onOpenAuth={(mode) => {
+            navigate('/');
+            handleOpenAuth(mode);
+          }}
+        />
+        {renderDbSettingsModal()}
+      </>
+    );
+  }
+
+  // Route 1B: Public Waiting-Room Live Token TV Screen (`/live-queue/[public_slug]`)
+  const liveQueueSlug = extractLiveQueueSlugFromPath(pathname);
+  if (liveQueueSlug) {
+    const isOwner = Boolean(
+      practiceBundle &&
+        (practiceBundle.doctorProfile.public_slug === liveQueueSlug ||
+          practiceBundle.teamDoctors?.some((d) => d.profile.public_slug === liveQueueSlug))
+    );
+    return (
+      <LiveQueueScreen
+        slug={liveQueueSlug}
+        localPracticeBundle={practiceBundle}
+        isAuthenticatedOwner={isOwner}
+        onNavigateBack={() => navigate(isOwner ? '/dashboard' : `/doctor/${liveQueueSlug}`)}
+      />
+    );
+  }
+
+  // Route 1C: Public Doctor Profile (`/doctor/[public_slug]`)
   const doctorSlug = extractDoctorSlugFromPath(pathname);
   if (doctorSlug) {
     const isOwner = Boolean(
-      practiceBundle && practiceBundle.doctorProfile.public_slug === doctorSlug
+      practiceBundle &&
+        (practiceBundle.doctorProfile.public_slug === doctorSlug ||
+          practiceBundle.teamDoctors?.some((d) => d.profile.public_slug === doctorSlug))
     );
     return (
       <>
@@ -412,6 +781,7 @@ export default function App() {
           knowledgeBase={knowledgeBase}
           isAuthenticatedOwner={isOwner}
           onNavigateHome={() => navigate(isOwner ? '/dashboard' : '/')}
+          onOpenDirectory={() => navigate('/directory')}
         />
         {renderDbSettingsModal()}
       </>
@@ -515,11 +885,18 @@ export default function App() {
           knowledgeBase={knowledgeBase}
           userEmail={activeUserEmail}
           isPreviewMode={isPreviewMode}
-          onUpdateKnowledgeBase={setKnowledgeBase}
+          onUpdateKnowledgeBase={handleUpdateKnowledgeBase}
+          onUpdateCustomDomain={handleUpdateCustomDomain}
+          onToggleAiReceptionist={handleToggleAiReceptionist}
+          onAddTeamDoctor={handleAddTeamDoctor}
+          onUpdateTeamDoctor={handleUpdateTeamDoctor}
+          onUpdateStaffMembers={handleUpdateStaffMembers}
           onUpdateProfile={handleUpdateProfile}
           onUpdateSchedules={handleUpdateSchedules}
           onUpdatePlanTier={handleUpdatePlanTier}
           onOpenPublicProfile={(slug) => navigate(`/doctor/${slug}`)}
+          onOpenLiveQueue={(slug) => navigate(`/live-queue/${slug}`)}
+          onOpenDirectory={() => navigate('/directory')}
           onSignOut={handleSignOut}
           onOpenDatabaseSettings={openDatabaseSettings}
         />
@@ -546,6 +923,7 @@ export default function App() {
     <>
       <LandingPage
         onOpenAuth={handleOpenAuth}
+        onOpenDirectory={() => navigate('/directory')}
         onOpenDatabaseSettings={openDatabaseSettings}
       />
       <AuthModal

@@ -11,14 +11,21 @@ import {
   LayoutDashboard,
   ListOrdered,
   Loader2,
+  Lock,
   LogOut,
   Menu,
+  MessageCircle,
   MessageSquareText,
+  Monitor,
+  Plus,
   QrCode,
+  ReceiptText,
   Settings,
   Share2,
   ShieldAlert,
   ShieldCheck,
+  UserPlus,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -32,20 +39,40 @@ import {
   formatTime12Hour,
   getPlanById,
 } from '../data/plans';
+import { getApiHeaders } from '../lib/supabase';
+import {
+  buildWhatsAppLink,
+  createClinicAppointment,
+  formatTokenNumber,
+  getTodayIsoDate,
+  loadTenantAppointments,
+  normalizeAppointmentList,
+  normalizeCustomDomain,
+  normalizeTenDigitPhone,
+  updateClinicAppointment,
+  validateCustomDomain,
+  writeLocalAppointments,
+} from '../lib/clinicStore';
 import type {
   AppointmentRecord,
+  AppointmentStatus,
   ClinicCountry,
   ClinicKnowledgeBaseExtras,
   CurrencyCode,
   DayTimingInput,
   HumanHandoffRecord,
+  PaymentMode,
   PlanTier,
   PracticeBundle,
+  StaffMember,
+  TeamDoctorFormInput,
 } from '../types/database';
 import { ArticleStudio } from './ArticleStudio';
 import { DeskQrPosterModal } from './DeskQrPosterModal';
 import { FrontDeskReceptionist } from './FrontDeskReceptionist';
+import { PaymentReceiptModal } from './PaymentReceiptModal';
 import { DatabaseSettingsButton } from './SupabaseSetupCard';
+import { TeamDoctorsSection } from './TeamDoctorsSection';
 
 type DashboardTab =
   | 'overview'
@@ -60,7 +87,12 @@ interface ClinicDashboardProps {
   knowledgeBase: ClinicKnowledgeBaseExtras;
   userEmail: string;
   isPreviewMode: boolean;
-  onUpdateKnowledgeBase: (next: ClinicKnowledgeBaseExtras) => void;
+  onUpdateKnowledgeBase: (next: ClinicKnowledgeBaseExtras) => Promise<void> | void;
+  onUpdateCustomDomain: (domain: string) => Promise<void>;
+  onToggleAiReceptionist: (enabled: boolean) => Promise<void>;
+  onAddTeamDoctor: (input: TeamDoctorFormInput) => Promise<void>;
+  onUpdateTeamDoctor: (doctorProfileId: string, input: TeamDoctorFormInput) => Promise<void>;
+  onUpdateStaffMembers: (nextStaff: StaffMember[]) => Promise<void>;
   onUpdateProfile: (updates: {
     clinicName: string;
     fullName: string;
@@ -82,6 +114,8 @@ interface ClinicDashboardProps {
   ) => Promise<void>;
   onUpdatePlanTier: (tier: PlanTier) => Promise<void>;
   onOpenPublicProfile: (slug: string) => void;
+  onOpenLiveQueue: (slug: string) => void;
+  onOpenDirectory: () => void;
   onSignOut: () => void;
   onOpenDatabaseSettings: () => void;
 }
@@ -101,28 +135,63 @@ export function ClinicDashboard({
   userEmail,
   isPreviewMode,
   onUpdateKnowledgeBase,
+  onUpdateCustomDomain,
+  onToggleAiReceptionist,
+  onAddTeamDoctor,
+  onUpdateTeamDoctor,
+  onUpdateStaffMembers,
   onUpdateProfile,
   onUpdateSchedules,
   onUpdatePlanTier,
   onOpenPublicProfile,
+  onOpenLiveQueue,
+  onOpenDirectory,
   onSignOut,
   onOpenDatabaseSettings,
 }: ClinicDashboardProps) {
   const { tenant, entitlement, doctorProfile, schedules } = bundle;
   const activePlan = getPlanById(entitlement.plan_tier);
+  const hasTvScreenEntitlement = activePlan.hasLiveTv;
+  const hasAiReceptionistEntitlement = activePlan.hasAiReceptionist;
+  const hasCustomDomainEntitlement = activePlan.hasCustomDomain;
+  const aiReceptionistEnabled = tenant.ai_receptionist_enabled !== false;
+
+  const teamDoctors = useMemo(
+    () =>
+      bundle.teamDoctors && bundle.teamDoctors.length > 0
+        ? bundle.teamDoctors
+        : [{ profile: doctorProfile, schedules }],
+    [bundle.teamDoctors, doctorProfile, schedules]
+  );
+  const staffMembers = useMemo(
+    () => bundle.staffMembers ?? tenant.staff_members ?? [],
+    [bundle.staffMembers, tenant.staff_members]
+  );
 
   const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
+  const [settingsSubTab, setSettingsSubTab] = useState<'clinic' | 'team' | 'plan'>('clinic');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedTvLink, setCopiedTvLink] = useState(false);
   const [qrModalOpen, setQrModalOpen] = useState(false);
 
-  // Receptionist Appointments & Human Handoff State
+  // Receptionist Appointments, Today's Queue, Walk-Ins & Receipt Modal State
   const [appointments, setAppointments] = useState<AppointmentRecord[]>([]);
   const [handoffs, setHandoffs] = useState<HumanHandoffRecord[]>([]);
-  const [queueCheckins, setQueueCheckins] = useState<Record<string, 'waiting' | 'in_room' | 'done'>>({});
+  const [queueFilter, setQueueFilter] = useState<'today' | 'all'>('today');
+  const [walkInModalOpen, setWalkInModalOpen] = useState(false);
+  const [walkInName, setWalkInName] = useState('');
+  const [walkInPhone, setWalkInPhone] = useState('');
+  const [walkInVisitType, setWalkInVisitType] = useState<'Walk-In Consultation' | 'Follow-Up'>(
+    'Walk-In Consultation'
+  );
+  const [walkInSubmitting, setWalkInSubmitting] = useState(false);
+  const [walkInError, setWalkInError] = useState<string | null>(null);
+  const [receiptAppointment, setReceiptAppointment] = useState<AppointmentRecord | null>(null);
   const [showPromptInspector, setShowPromptInspector] = useState(false);
+  const [togglingReceptionist, setTogglingReceptionist] = useState(false);
 
-  // Knowledge Base Editor Form State
+  // Knowledge Base Editor Form State (synced with persistent prop)
   const [kbServicesText, setKbServicesText] = useState(() => knowledgeBase.services.join(', '));
   const [kbVisitTypesText, setKbVisitTypesText] = useState(() =>
     knowledgeBase.visitTypes.join(', ')
@@ -130,6 +199,26 @@ export function ClinicDashboard({
   const [kbPreVisit, setKbPreVisit] = useState(knowledgeBase.preVisitInstructions);
   const [kbInsurance, setKbInsurance] = useState(knowledgeBase.insuranceNotes);
   const [kbSavedNotice, setKbSavedNotice] = useState(false);
+  const [savingKb, setSavingKb] = useState(false);
+
+  // Custom Domain State (Pro+)
+  const [customDomainInput, setCustomDomainInput] = useState(tenant.custom_domain ?? '');
+  const [savingCustomDomain, setSavingCustomDomain] = useState(false);
+  const [customDomainNotice, setCustomDomainNotice] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setKbServicesText(knowledgeBase.services.join(', '));
+    setKbVisitTypesText(knowledgeBase.visitTypes.join(', '));
+    setKbPreVisit(knowledgeBase.preVisitInstructions);
+    setKbInsurance(knowledgeBase.insuranceNotes);
+  }, [knowledgeBase]);
+
+  useEffect(() => {
+    setCustomDomainInput(tenant.custom_domain ?? '');
+  }, [tenant.custom_domain]);
 
   // Editable Profile & Clinic Settings State
   const [profileForm, setProfileForm] = useState({
@@ -185,18 +274,31 @@ export function ClinicDashboard({
 
   const loadReceptionistState = useCallback(async () => {
     try {
-      const res = await fetch(`/api/receptionist/state/${encodeURIComponent(tenant.id)}`);
+      const mergedAppointments = await loadTenantAppointments(tenant.id);
+      setAppointments(mergedAppointments);
+    } catch {
+      // Ignore storage/network errors while loading queue
+    }
+
+    try {
+      const res = await fetch(`/api/receptionist/state/${encodeURIComponent(tenant.id)}`, {
+        headers: await getApiHeaders(),
+      });
       if (!res.ok) return;
       const data = await res.json();
-      setAppointments(data.appointments ?? []);
       setHandoffs(data.handoffs ?? []);
     } catch {
-      // Ignore network errors while background syncing
+      // Ignore network errors while background syncing handoffs
     }
   }, [tenant.id]);
 
   useEffect(() => {
     loadReceptionistState();
+    const handleStorage = () => {
+      void loadReceptionistState();
+    };
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
   }, [loadReceptionistState]);
 
   const openHandoffsCount = useMemo(
@@ -234,16 +336,15 @@ export function ClinicDashboard({
         clinic_name: tenant.clinic_name,
         city: tenant.city,
         clinic_address: tenant.clinic_address,
-        doctors: [
-          {
-            full_name: doctorProfile.full_name,
-            qualifications: doctorProfile.qualifications,
-            specialty: doctorProfile.specialty,
-            medical_registration_number: doctorProfile.medical_registration_number,
-            consultation_fee: doctorProfile.consultation_fee,
-            currency: doctorProfile.currency,
-          },
-        ],
+        doctors: teamDoctors.map((td) => ({
+          full_name: td.profile.full_name,
+          qualifications: td.profile.qualifications,
+          specialty: td.profile.specialty,
+          medical_registration_number: td.profile.medical_registration_number,
+          consultation_fee: td.profile.consultation_fee,
+          currency: td.profile.currency,
+          public_slug: td.profile.public_slug,
+        })),
         weekly_timings: schedules
           .filter((s) => s.is_active)
           .map((s) => ({
@@ -272,7 +373,7 @@ STRICT SAFETY & COMPLIANCE RULES:
 
 CLINIC KNOWLEDGE BASE:
 ${clinicProfileJson}`;
-  }, [tenant, doctorProfile, schedules, knowledgeBase]);
+  }, [tenant, doctorProfile, teamDoctors, schedules, knowledgeBase]);
 
   const handleCopyLink = async () => {
     try {
@@ -293,7 +394,7 @@ ${clinicProfileJson}`;
     }
   };
 
-  const handleSaveKnowledgeBase = (e: FormEvent) => {
+  const handleSaveKnowledgeBase = async (e: FormEvent) => {
     e.preventDefault();
     const services = kbServicesText
       .split(',')
@@ -304,22 +405,65 @@ ${clinicProfileJson}`;
       .map((s) => s.trim())
       .filter(Boolean);
 
-    onUpdateKnowledgeBase({
-      services: services.length > 0 ? services : [`General ${doctorProfile.specialty} Consultation`],
-      visitTypes:
-        visitTypes.length > 0 ? visitTypes : ['New In-Clinic Consultation', 'Follow-Up Visit'],
-      preVisitInstructions: kbPreVisit.trim(),
-      insuranceNotes: kbInsurance.trim(),
-    });
-    setKbSavedNotice(true);
-    window.setTimeout(() => setKbSavedNotice(false), 2400);
+    setSavingKb(true);
+    try {
+      await onUpdateKnowledgeBase({
+        services: services.length > 0 ? services : [`General ${doctorProfile.specialty} Consultation`],
+        visitTypes:
+          visitTypes.length > 0 ? visitTypes : ['New In-Clinic Consultation', 'Follow-Up Visit'],
+        preVisitInstructions: kbPreVisit.trim(),
+        insuranceNotes: kbInsurance.trim(),
+      });
+      setKbSavedNotice(true);
+      window.setTimeout(() => setKbSavedNotice(false), 2600);
+    } finally {
+      setSavingKb(false);
+    }
+  };
+
+  const handleSaveCustomDomain = async (e: FormEvent) => {
+    e.preventDefault();
+    setCustomDomainNotice(null);
+    const validationError = validateCustomDomain(customDomainInput);
+    if (validationError) {
+      setCustomDomainNotice({ type: 'error', text: validationError });
+      return;
+    }
+    const normalized = normalizeCustomDomain(customDomainInput);
+    setSavingCustomDomain(true);
+    try {
+      await onUpdateCustomDomain(normalized);
+      setCustomDomainInput(normalized);
+      setCustomDomainNotice({
+        type: 'success',
+        text: normalized
+          ? `Custom domain ${normalized} saved. Point a CNAME record to cname.cliniva.app.`
+          : 'Custom domain cleared.',
+      });
+    } catch (err) {
+      setCustomDomainNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to save custom domain.',
+      });
+    } finally {
+      setSavingCustomDomain(false);
+    }
+  };
+
+  const handleToggleReceptionistState = async () => {
+    setTogglingReceptionist(true);
+    try {
+      await onToggleAiReceptionist(!aiReceptionistEnabled);
+    } finally {
+      setTogglingReceptionist(false);
+    }
   };
 
   const handleResolveHandoff = async (handoffId: string) => {
     try {
       const res = await fetch(
         `/api/receptionist/handoffs/${encodeURIComponent(tenant.id)}/${encodeURIComponent(handoffId)}/resolve`,
-        { method: 'PATCH' }
+        { method: 'PATCH', headers: await getApiHeaders() }
       );
       if (!res.ok) return;
       setHandoffs((prev) =>
@@ -427,12 +571,121 @@ ${clinicProfileJson}`;
     }
   };
 
-  const cycleQueueStatus = (id: string) => {
-    setQueueCheckins((prev) => {
-      const current = prev[id] ?? 'waiting';
-      const next = current === 'waiting' ? 'in_room' : current === 'in_room' ? 'done' : 'waiting';
-      return { ...prev, [id]: next };
-    });
+  const todayIso = getTodayIsoDate();
+
+  const todaysAppointments = useMemo(
+    () =>
+      appointments
+        .filter((a) => a.appointment_date === todayIso && a.status !== 'cancelled')
+        .sort((a, b) => (a.token_number || 0) - (b.token_number || 0)),
+    [appointments, todayIso]
+  );
+
+  const visibleQueueAppointments = useMemo(
+    () => (queueFilter === 'today' ? todaysAppointments : appointments),
+    [queueFilter, todaysAppointments, appointments]
+  );
+
+  const nowServingAppointment = useMemo(
+    () => todaysAppointments.find((a) => a.status === 'checked_in') ?? null,
+    [todaysAppointments]
+  );
+
+  const waitingTodayCount = useMemo(
+    () =>
+      todaysAppointments.filter(
+        (a) => a.status === 'confirmed' || a.status === 'rescheduled'
+      ).length,
+    [todaysAppointments]
+  );
+
+  const completedTodayCount = useMemo(
+    () => todaysAppointments.filter((a) => a.status === 'completed').length,
+    [todaysAppointments]
+  );
+
+  const handleAdvanceStatus = async (appt: AppointmentRecord) => {
+    let nextStatus: AppointmentStatus;
+    if (appt.status === 'confirmed' || appt.status === 'rescheduled') {
+      nextStatus = 'checked_in';
+    } else if (appt.status === 'checked_in') {
+      nextStatus = 'completed';
+    } else {
+      nextStatus = 'confirmed';
+    }
+    const updated = await updateClinicAppointment(tenant.id, appt.id, { status: nextStatus });
+    setAppointments(updated);
+  };
+
+  const handleCreateWalkIn = async (e: FormEvent) => {
+    e.preventDefault();
+    setWalkInError(null);
+    if (!walkInName.trim()) {
+      setWalkInError('Enter the walk-in patient name.');
+      return;
+    }
+    const normalizedPhone = normalizeTenDigitPhone(walkInPhone);
+    if (!normalizedPhone) {
+      setWalkInError('Enter a valid 10-digit mobile number.');
+      return;
+    }
+
+    setWalkInSubmitting(true);
+    try {
+      const now = new Date();
+      const nowSlot = `${String(now.getHours()).padStart(2, '0')}:${String(
+        now.getMinutes()
+      ).padStart(2, '0')}`;
+      const { appointments: updatedList } = await createClinicAppointment({
+        tenant,
+        doctorProfile,
+        appointmentDate: todayIso,
+        slotTime: nowSlot,
+        visitType: walkInVisitType,
+        patientFullName: walkInName.trim(),
+        patientPhone: normalizedPhone,
+        isWalkIn: true,
+        initialStatus: 'confirmed',
+      });
+      setAppointments(updatedList);
+      setWalkInName('');
+      setWalkInPhone('');
+      setWalkInVisitType('Walk-In Consultation');
+      setWalkInModalOpen(false);
+      setQueueFilter('today');
+    } catch (err) {
+      setWalkInError(err instanceof Error ? err.message : 'Could not add walk-in patient.');
+    } finally {
+      setWalkInSubmitting(false);
+    }
+  };
+
+  const handleSaveReceipt = async (
+    appointmentId: string,
+    receipt: {
+      receipt_number: string;
+      payment_amount: number;
+      payment_mode: PaymentMode;
+      paid_at: string;
+    }
+  ) => {
+    const updated = await updateClinicAppointment(tenant.id, appointmentId, receipt);
+    setAppointments(updated);
+    const refreshed = updated.find((a) => a.id === appointmentId) ?? null;
+    if (refreshed) {
+      setReceiptAppointment(refreshed);
+    }
+  };
+
+  const handleCopyTvLink = async () => {
+    const tvUrl = `${window.location.origin}/live-queue/${doctorProfile.public_slug}`;
+    try {
+      await navigator.clipboard.writeText(tvUrl);
+      setCopiedTvLink(true);
+      window.setTimeout(() => setCopiedTvLink(false), 2000);
+    } catch {
+      setCopiedTvLink(false);
+    }
   };
 
   const whatsappShareUrl = `https://wa.me/?text=${encodeURIComponent(
@@ -515,8 +768,16 @@ ${clinicProfileJson}`;
       </nav>
 
       {/* Account Footer */}
-      <div className="px-4 py-4 border-t border-slate-200">
-        <p className="text-xs text-slate-500 truncate mb-2.5" title={userEmail}>
+      <div className="px-4 py-4 border-t border-slate-200 space-y-2.5">
+        <button
+          type="button"
+          onClick={onOpenDirectory}
+          className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-teal-900 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+        >
+          <Globe className="w-3.5 h-3.5" />
+          <span>Public Patient Directory</span>
+        </button>
+        <p className="text-xs text-slate-500 truncate pt-1" title={userEmail}>
           {userEmail}
         </p>
         <button
@@ -566,15 +827,30 @@ ${clinicProfileJson}`;
             </button>
 
             <div className="flex items-center gap-2.5 min-w-0">
-              <span className="font-display text-sm sm:text-base font-bold text-slate-900 truncate max-w-[180px] sm:max-w-[260px]">
+              <span className="font-display text-sm sm:text-base font-bold text-slate-900 truncate max-w-[160px] sm:max-w-[230px]">
                 {tenant.clinic_name}
               </span>
-              <span
-                data-testid="active-plan-badge"
-                className="inline-flex items-center px-2.5 py-0.5 text-xs font-semibold text-teal-900 bg-teal-50 border border-teal-200 rounded-md whitespace-nowrap shrink-0"
-              >
-                {activePlan.name}
-              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <label htmlFor="topbar-plan-switcher" className="sr-only">
+                  Active Subscription Plan
+                </label>
+                <select
+                  id="topbar-plan-switcher"
+                  data-testid="active-plan-switcher"
+                  aria-label="Active subscription plan"
+                  disabled={Boolean(updatingPlan)}
+                  value={entitlement.plan_tier}
+                  onChange={(e) => void handleSelectPlan(e.target.value as PlanTier)}
+                  className="h-8 pl-2.5 pr-7 text-xs font-semibold text-teal-900 bg-teal-50 hover:bg-teal-100/80 border border-teal-200 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700/20 cursor-pointer disabled:opacity-60"
+                >
+                  {PLANS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      Plan: {p.name}
+                    </option>
+                  ))}
+                </select>
+                {updatingPlan && <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-700" />}
+              </div>
             </div>
           </div>
 
@@ -676,14 +952,14 @@ ${clinicProfileJson}`;
               {/* 4-Column Entitlements & Practice KPIs */}
               <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
                 <div className="bg-white rounded-xl border border-slate-200 p-5">
-                  <p className="text-xs text-slate-500">Active Plan</p>
+                  <p className="text-xs text-slate-500">Active Plan &amp; Seats</p>
                   <p className="mt-2 font-display text-xl font-bold text-slate-900">
                     {activePlan.name}
                   </p>
                   <p className="mt-1 text-xs text-slate-500 font-mono tabular-nums">
-                    Max {entitlement.max_doctors}{' '}
-                    {entitlement.max_doctors === 1 ? 'Doctor' : 'Doctors'} ·{' '}
-                    {entitlement.articles_limit} Articles/mo
+                    {teamDoctors.length}/{activePlan.maxDoctors}{' '}
+                    {activePlan.maxDoctors === 1 ? 'Doc' : 'Docs'} · {staffMembers.length}/
+                    {activePlan.maxStaff} Staff · {activePlan.articlesLimit}/mo
                   </p>
                 </div>
 
@@ -825,7 +1101,7 @@ ${clinicProfileJson}`;
             </div>
           )}
 
-          {/* TAB 2: TODAY'S QUEUE */}
+          {/* TAB 2: TODAY'S QUEUE & WALK-IN ENTRY */}
           {activeTab === 'queue' && (
             <div className="space-y-6">
               <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
@@ -836,76 +1112,259 @@ ${clinicProfileJson}`;
                   <p className="mt-1 text-sm text-slate-600">
                     {todaySchedule
                       ? `Clinic hours today: ${formatTime12Hour(todaySchedule.start_time)} – ${formatTime12Hour(todaySchedule.end_time)} (${todaySchedule.slot_duration_minutes}-min slots)`
-                      : `Clinic is scheduled as closed on ${todayName}.`}
+                      : `Clinic is scheduled as closed on ${todayName}. Walk-ins can still be logged below.`}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('receptionist')}
-                  className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap self-start sm:self-auto cursor-pointer"
-                >
-                  Book Test Slot via AI Receptionist
-                </button>
+
+                <div className="flex flex-wrap items-center gap-2.5 self-start sm:self-auto">
+                  {hasTvScreenEntitlement && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenLiveQueue(doctorProfile.public_slug)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-800 bg-white hover:bg-slate-50 border border-slate-300 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      <Monitor className="w-3.5 h-3.5 text-teal-700" />
+                      <span>Open Waiting-Room TV</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWalkInError(null);
+                      setWalkInModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Add Walk-In Patient</span>
+                  </button>
+                </div>
               </div>
 
-              <section className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-                <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
-                  <h2 className="font-display text-base font-semibold text-slate-900">
-                    Patient Queue &amp; Confirmed Bookings
-                  </h2>
-                  <span className="font-mono text-xs text-slate-500 tabular-nums">
-                    {appointments.length} total bookings
-                  </span>
+              {/* Queue Live KPI Row */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="bg-white rounded-xl border border-slate-200 p-4">
+                  <p className="text-xs text-slate-500">Now Serving (Checked-In)</p>
+                  <p className="mt-1 font-mono text-2xl font-bold text-teal-800 tabular-nums">
+                    {nowServingAppointment
+                      ? `${formatTokenNumber(nowServingAppointment.token_number)} · ${nowServingAppointment.patient_full_name}`
+                      : '—'}
+                  </p>
+                </div>
+                <div className="bg-white rounded-xl border border-slate-200 p-4">
+                  <p className="text-xs text-slate-500">Waiting Today (Confirmed)</p>
+                  <p className="mt-1 font-mono text-2xl font-bold text-slate-900 tabular-nums">
+                    {waitingTodayCount}
+                  </p>
+                </div>
+                <div className="bg-white rounded-xl border border-slate-200 p-4">
+                  <p className="text-xs text-slate-500">Completed Today</p>
+                  <p className="mt-1 font-mono text-2xl font-bold text-slate-900 tabular-nums">
+                    {completedTodayCount}
+                  </p>
+                </div>
+              </div>
+
+              {/* Waiting-Room TV Screen Banner (Pro & Elite Active / Upgrade Prompt on Starter & Growth) */}
+              <section className="bg-white rounded-2xl border border-slate-200 px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-start gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-lg bg-slate-900 text-teal-400 flex items-center justify-center shrink-0 mt-0.5">
+                    <Monitor className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="font-display text-sm font-semibold text-slate-900">
+                      Waiting-Room Live Token TV Screen
+                    </p>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      {hasTvScreenEntitlement ? (
+                        <>
+                          Active on your <strong>{activePlan.name}</strong> plan at{' '}
+                          <span className="font-mono text-teal-800">
+                            /live-queue/{doctorProfile.public_slug}
+                          </span>
+                          . Displays the current &ldquo;Now Serving&rdquo; token and next 3 waiting
+                          tokens automatically.
+                        </>
+                      ) : (
+                        <>
+                          Included on <strong>Pro</strong> and <strong>Elite</strong> plans. Upgrade
+                          in Clinic Settings to display{' '}
+                          <span className="font-mono text-slate-700">
+                            /live-queue/{doctorProfile.public_slug}
+                          </span>{' '}
+                          on your waiting-room TV or tablet.
+                        </>
+                      )}
+                    </p>
+                  </div>
                 </div>
 
-                {appointments.length === 0 ? (
-                  <div className="px-6 py-12 text-center space-y-3">
-                    <p className="text-sm font-medium text-slate-800">
-                      No patients checked into the queue yet
-                    </p>
-                    <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
-                      Share your Desk QR Standee or test a booking in the AI Receptionist tab —
-                      confirmed slots appear here immediately with token tracking.
-                    </p>
-                    <div className="pt-2 flex items-center justify-center gap-3">
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {hasTvScreenEntitlement ? (
+                    <>
                       <button
                         type="button"
-                        onClick={() => setQrModalOpen(true)}
-                        className="px-4 py-2 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                        onClick={handleCopyTvLink}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
                       >
-                        Download Desk QR Poster
+                        {copiedTvLink ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-teal-700" />
+                            <span>TV Link Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>Copy TV Link</span>
+                          </>
+                        )}
                       </button>
                       <button
                         type="button"
-                        onClick={() => setActiveTab('receptionist')}
-                        className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+                        onClick={() => onOpenLiveQueue(doctorProfile.public_slug)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
                       >
-                        Open AI Receptionist
+                        <span>Launch TV Screen</span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('settings')}
+                      className="px-3.5 py-2 text-xs font-medium text-teal-900 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      Upgrade to Pro / Elite
+                    </button>
+                  )}
+                </div>
+              </section>
+
+              {/* Queue Table */}
+              <section className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                <div className="px-6 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <h2 className="font-display text-base font-semibold text-slate-900">
+                      Patient Queue &amp; Bookings
+                    </h2>
+                    <div className="inline-flex p-0.5 bg-slate-100 rounded-lg border border-slate-200 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setQueueFilter('today')}
+                        className={`px-2.5 py-1 font-medium rounded-md transition-colors cursor-pointer ${
+                          queueFilter === 'today'
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Today ({todaysAppointments.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setQueueFilter('all')}
+                        className={`px-2.5 py-1 font-medium rounded-md transition-colors cursor-pointer ${
+                          queueFilter === 'all'
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        All Dates ({appointments.length})
+                      </button>
+                    </div>
+                  </div>
+
+                  <span className="font-mono text-xs text-slate-500 tabular-nums">
+                    {visibleQueueAppointments.length} shown
+                  </span>
+                </div>
+
+                {visibleQueueAppointments.length === 0 ? (
+                  <div className="px-6 py-12 text-center space-y-3">
+                    <p className="text-sm font-medium text-slate-800">
+                      {queueFilter === 'today'
+                        ? 'No patients in today’s queue yet'
+                        : 'No patient bookings recorded yet'}
+                    </p>
+                    <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
+                      Add a walk-in patient directly, or book a slot from your public doctor page (
+                      <span className="font-mono text-slate-700">{relativeProfilePath}</span>) to
+                      assign the first token.
+                    </p>
+                    <div className="pt-2 flex flex-wrap items-center justify-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setWalkInError(null);
+                          setWalkInModalOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+                      >
+                        <UserPlus className="w-3.5 h-3.5" />
+                        <span>Add Walk-In Patient</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenPublicProfile(doctorProfile.public_slug)}
+                        className="px-4 py-2 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                      >
+                        Book Slot on Public Page
                       </button>
                     </div>
                   </div>
                 ) : (
                   <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse min-w-[700px]">
+                    <table className="w-full text-left border-collapse min-w-[860px]">
                       <thead>
                         <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-500">
-                          <th className="py-3 px-6">Token / Code</th>
+                          <th className="py-3 px-5">Token</th>
                           <th className="py-3 px-4">Patient</th>
-                          <th className="py-3 px-4">Visit Type</th>
-                          <th className="py-3 px-4">Date &amp; Slot</th>
-                          <th className="py-3 px-4">Queue Stage</th>
-                          <th className="py-3 px-6 text-right">Action</th>
+                          <th className="py-3 px-4">Visit &amp; Slot</th>
+                          <th className="py-3 px-4">Status</th>
+                          <th className="py-3 px-5 text-right">Workflow Actions</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 text-sm">
-                        {appointments.map((appt, index) => {
-                          const stage = queueCheckins[appt.id] ?? 'waiting';
+                        {visibleQueueAppointments.map((appt) => {
+                          const isConfirmed =
+                            appt.status === 'confirmed' || appt.status === 'rescheduled';
+                          const isCheckedIn = appt.status === 'checked_in';
+                          const isCompleted = appt.status === 'completed';
+                          const canGenerateReceipt = isCheckedIn || isCompleted;
+
+                          const reminderWhatsAppUrl = buildWhatsAppLink({
+                            phone: appt.patient_phone,
+                            country: tenant.country,
+                            message: [
+                              `Hello ${appt.patient_full_name}, this is a reminder for your consultation at ${tenant.clinic_name}.`,
+                              `Doctor: ${doctorProfile.full_name}`,
+                              `Token: ${formatTokenNumber(appt.token_number)} (${appt.confirmation_code})`,
+                              `Date & Slot: ${appt.appointment_date} at ${
+                                appt.is_walk_in ? 'Walk-In Queue' : formatTime12Hour(appt.slot_time)
+                              }`,
+                              `Address: ${tenant.clinic_address}, ${tenant.city}`,
+                            ].join('\n'),
+                          });
+
                           return (
                             <tr key={appt.id} className="hover:bg-slate-50/70">
-                              <td className="py-3.5 px-6 font-mono text-xs font-medium text-slate-900 tabular-nums">
-                                #{String(index + 1).padStart(2, '0')} · {appt.confirmation_code}
+                              <td className="py-3.5 px-5 align-middle">
+                                <div className="flex items-center gap-2">
+                                  <span className="font-mono text-base font-bold text-slate-900 tabular-nums">
+                                    {formatTokenNumber(appt.token_number)}
+                                  </span>
+                                  {appt.is_walk_in && (
+                                    <span className="text-[10px] font-mono uppercase tracking-wide text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
+                                      Walk-In
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="font-mono text-[11px] text-slate-500">
+                                  {appt.confirmation_code}
+                                </p>
                               </td>
-                              <td className="py-3.5 px-4">
+
+                              <td className="py-3.5 px-4 align-middle">
                                 <p className="font-medium text-slate-900">
                                   {appt.patient_full_name}
                                 </p>
@@ -913,35 +1372,86 @@ ${clinicProfileJson}`;
                                   {appt.patient_phone}
                                 </p>
                               </td>
-                              <td className="py-3.5 px-4 text-xs text-slate-600">
-                                {appt.visit_type}
+
+                              <td className="py-3.5 px-4 align-middle">
+                                <p className="text-xs font-medium text-slate-800">
+                                  {appt.visit_type}
+                                </p>
+                                <p className="font-mono text-[11px] text-slate-500 tabular-nums">
+                                  {appt.appointment_date} ·{' '}
+                                  {appt.is_walk_in
+                                    ? `Added ${formatTime12Hour(appt.slot_time)}`
+                                    : formatTime12Hour(appt.slot_time)}
+                                </p>
                               </td>
-                              <td className="py-3.5 px-4 font-mono text-xs text-slate-800 tabular-nums">
-                                {appt.appointment_date} · {formatTime12Hour(appt.slot_time)}
+
+                              <td className="py-3.5 px-4 align-middle">
+                                {isConfirmed && (
+                                  <span className="inline-flex items-center px-2.5 py-1 text-xs font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-md whitespace-nowrap">
+                                    Confirmed
+                                  </span>
+                                )}
+                                {isCheckedIn && (
+                                  <span className="inline-flex items-center px-2.5 py-1 text-xs font-medium text-teal-900 bg-teal-50 border border-teal-200 rounded-md whitespace-nowrap">
+                                    Checked-In
+                                  </span>
+                                )}
+                                {isCompleted && (
+                                  <span className="inline-flex items-center px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 border border-slate-200 rounded-md whitespace-nowrap">
+                                    Completed
+                                  </span>
+                                )}
+                                {appt.receipt_number && (
+                                  <p className="mt-1 font-mono text-[10px] text-emerald-800">
+                                    PAID · {appt.payment_mode}
+                                  </p>
+                                )}
                               </td>
-                              <td className="py-3.5 px-4 text-xs font-medium">
-                                {stage === 'waiting' && (
-                                  <span className="text-amber-800">Waiting Room</span>
-                                )}
-                                {stage === 'in_room' && (
-                                  <span className="text-teal-800">In Consultation</span>
-                                )}
-                                {stage === 'done' && (
-                                  <span className="text-slate-500">Completed</span>
-                                )}
-                              </td>
-                              <td className="py-3.5 px-6 text-right">
-                                <button
-                                  type="button"
-                                  onClick={() => cycleQueueStatus(appt.id)}
-                                  className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap"
-                                >
-                                  {stage === 'waiting'
-                                    ? 'Call In'
-                                    : stage === 'in_room'
-                                      ? 'Mark Complete'
-                                      : 'Reopen'}
-                                </button>
+
+                              <td className="py-3.5 px-5 align-middle text-right">
+                                <div className="inline-flex flex-wrap items-center justify-end gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleAdvanceStatus(appt)}
+                                    className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                                      isConfirmed
+                                        ? 'bg-teal-700 hover:bg-teal-800 text-white'
+                                        : isCheckedIn
+                                          ? 'bg-slate-900 hover:bg-slate-800 text-white'
+                                          : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    {isConfirmed
+                                      ? 'Check In'
+                                      : isCheckedIn
+                                        ? 'Mark Completed'
+                                        : 'Reopen'}
+                                  </button>
+
+                                  <a
+                                    href={reminderWhatsAppUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-emerald-900 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors whitespace-nowrap"
+                                    title="Send WhatsApp Reminder"
+                                  >
+                                    <MessageCircle className="w-3.5 h-3.5" />
+                                    <span>WhatsApp</span>
+                                  </a>
+
+                                  {canGenerateReceipt && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setReceiptAppointment(appt)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white hover:bg-slate-50 border border-slate-300 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                                    >
+                                      <ReceiptText className="w-3.5 h-3.5 text-teal-700" />
+                                      <span>
+                                        {appt.receipt_number ? 'View Receipt' : 'Generate Receipt'}
+                                      </span>
+                                    </button>
+                                  )}
+                                </div>
                               </td>
                             </tr>
                           );
@@ -1335,57 +1845,127 @@ ${clinicProfileJson}`;
 
           {/* TAB 4: AUTHORITY ARTICLES */}
           {activeTab === 'articles' && (
-            <div className="space-y-4">
-              <div className="px-4 py-3 rounded-xl bg-white border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
-                <span>
-                  Monthly Authority Article Quota ({activePlan.name} Plan):{' '}
-                  <strong className="font-mono text-slate-900 tabular-nums">
-                    {entitlement.articles_limit} articles / month
-                  </strong>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('settings')}
-                  className="font-medium text-teal-800 hover:underline cursor-pointer"
-                >
-                  Upgrade Quota
-                </button>
-              </div>
-              <ArticleStudio
-                tenant={tenant}
-                doctorProfile={doctorProfile}
-                onOpenPublicProfile={onOpenPublicProfile}
-              />
-            </div>
+            <ArticleStudio
+              tenant={tenant}
+              doctorProfile={doctorProfile}
+              planTier={entitlement.plan_tier}
+              articlesLimit={activePlan.articlesLimit}
+              onOpenPublicProfile={onOpenPublicProfile}
+              onUpgradePlan={handleSelectPlan}
+            />
           )}
 
           {/* TAB 5: AI RECEPTIONIST */}
           {activeTab === 'receptionist' && (
             <div className="space-y-8">
-              <div>
-                <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900">
-                  24/7 AI Receptionist
-                </h1>
-                <p className="mt-1.5 text-sm text-slate-600">
-                  Grounded exclusively in your verified Clinic Knowledge Base with strict medical
-                  safety refusals, emergency escalation, and 5-point confirmed slot booking.
-                </p>
+              <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+                <div>
+                  <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900">
+                    24/7 AI Receptionist
+                  </h1>
+                  <p className="mt-1.5 text-sm text-slate-600">
+                    Grounded exclusively in your persistent Clinic Knowledge Base with strict
+                    medical safety refusals, emergency escalation, and 5-point confirmed slot
+                    booking.
+                  </p>
+                </div>
+
+                {hasAiReceptionistEntitlement && (
+                  <button
+                    type="button"
+                    disabled={togglingReceptionist}
+                    onClick={() => void handleToggleReceptionistState()}
+                    className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap self-start sm:self-auto cursor-pointer ${
+                      aiReceptionistEnabled
+                        ? 'bg-teal-50 text-teal-900 border-teal-200 hover:bg-teal-100'
+                        : 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200'
+                    }`}
+                  >
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        aiReceptionistEnabled ? 'bg-teal-600' : 'bg-slate-400'
+                      }`}
+                    />
+                    <span>
+                      {aiReceptionistEnabled
+                        ? '24/7 AI Receptionist: Active'
+                        : '24/7 AI Receptionist: Paused'}
+                    </span>
+                  </button>
+                )}
               </div>
 
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-                <div className="lg:col-span-7">
-                  <FrontDeskReceptionist
-                    tenant={tenant}
-                    doctorProfile={doctorProfile}
-                    schedules={schedules}
-                    knowledgeBase={knowledgeBase}
-                    mode="dashboard_test"
-                    onStateSynced={({ appointments: nextAppts, handoffs: nextHandoffs }) => {
-                      setAppointments(nextAppts);
-                      setHandoffs(nextHandoffs);
-                    }}
-                  />
-                </div>
+              {!hasAiReceptionistEntitlement ? (
+                <section className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 max-w-3xl">
+                  <div className="flex items-start gap-4">
+                    <div className="w-11 h-11 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 flex items-center justify-center shrink-0">
+                      <Lock className="w-5 h-5" />
+                    </div>
+                    <div className="space-y-3">
+                      <h2 className="font-display text-lg font-bold text-slate-900">
+                        24/7 Web AI Receptionist unlocks on Growth, Pro &amp; Elite
+                      </h2>
+                      <p className="text-sm text-slate-600 leading-relaxed">
+                        Your current <strong>Starter</strong> plan includes your 1-Page Clinic
+                        Website, direct 30-second slot booking, Desk QR Standee, and PDF Payment
+                        Receipts. Upgrade to <strong>Growth</strong> (₹1,999/mo + GST · $99/mo) to
+                        enable the 24/7 grounded AI Receptionist, automated handoff escalation, and
+                        1 receptionist seat.
+                      </p>
+                      <div className="pt-2 flex flex-wrap items-center gap-3">
+                        <button
+                          type="button"
+                          disabled={Boolean(updatingPlan)}
+                          onClick={() => void handleSelectPlan('growth')}
+                          className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors cursor-pointer"
+                        >
+                          {updatingPlan === 'growth' && (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          )}
+                          <span>Switch to Growth Plan</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveTab('settings');
+                            setSettingsSubTab('plan');
+                          }}
+                          className="px-4 py-2.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+                        >
+                          Compare All 4 Plans
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+              ) : (
+                <>
+                  {!aiReceptionistEnabled && (
+                    <div className="px-4 py-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950">
+                      Your 24/7 AI Receptionist is currently paused on public patient pages. Toggle
+                      it back to <strong>Active</strong> above whenever you are ready to accept AI
+                      front-desk chats. You can still test the widget below.
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                    <div className="lg:col-span-7">
+                      <FrontDeskReceptionist
+                        tenant={tenant}
+                        doctorProfile={doctorProfile}
+                        schedules={schedules}
+                        knowledgeBase={knowledgeBase}
+                        mode="dashboard_test"
+                        onStateSynced={({ appointments: nextAppts, handoffs: nextHandoffs }) => {
+                          setAppointments((prev) => {
+                            const merged = normalizeAppointmentList([...prev, ...nextAppts]);
+                            writeLocalAppointments(tenant.id, merged);
+                            return merged;
+                          });
+                          setHandoffs(nextHandoffs);
+                        }}
+                      />
+                    </div>
 
                 <section className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 p-6">
                   <h2 className="font-display text-base font-semibold text-slate-900">
@@ -1583,17 +2163,82 @@ ${clinicProfileJson}`;
                   </div>
                 )}
               </section>
+                </>
+              )}
             </div>
           )}
 
-          {/* TAB 6: CLINIC SETTINGS (Clinic Info + Subscription Plan & Entitlements) */}
+          {/* TAB 6: CLINIC SETTINGS (Clinic & Knowledge Base, Team & Doctors, Plan & Entitlements) */}
           {activeTab === 'settings' && (
-            <div className="space-y-10">
-              {/* Clinic Metadata Form */}
-              <section className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 max-w-3xl">
-                <h1 className="font-display text-xl font-bold text-slate-900 pb-4 border-b border-slate-100">
-                  Clinic Settings
-                </h1>
+            <div className="space-y-8">
+              <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+                <div>
+                  <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900">
+                    Clinic Settings
+                  </h1>
+                  <p className="mt-1 text-sm text-slate-600">
+                    Manage clinic metadata, persistent AI Knowledge Base, custom domain, multi-doctor
+                    team seats, and active plan entitlements.
+                  </p>
+                </div>
+
+                <div
+                  role="tablist"
+                  aria-label="Clinic settings sections"
+                  className="inline-flex items-center p-1 bg-slate-200/70 rounded-lg self-start sm:self-auto"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={settingsSubTab === 'clinic'}
+                    onClick={() => setSettingsSubTab('clinic')}
+                    className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                      settingsSubTab === 'clinic'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Clinic &amp; Knowledge Base
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={settingsSubTab === 'team'}
+                    onClick={() => setSettingsSubTab('team')}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                      settingsSubTab === 'team'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Users className="w-3.5 h-3.5" />
+                    <span>
+                      Team &amp; Doctors ({teamDoctors.length}/{activePlan.maxDoctors})
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={settingsSubTab === 'plan'}
+                    onClick={() => setSettingsSubTab('plan')}
+                    className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                      settingsSubTab === 'plan'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Plan &amp; Entitlements
+                  </button>
+                </div>
+              </div>
+
+              {settingsSubTab === 'clinic' && (
+                <div className="space-y-8 max-w-3xl">
+                  {/* Clinic Metadata Form */}
+                  <section className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8">
+                    <h2 className="font-display text-lg font-bold text-slate-900 pb-4 border-b border-slate-100">
+                      Clinic Profile &amp; Google Review Link
+                    </h2>
                 <form onSubmit={handleSaveProfile} className="mt-6 space-y-5">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
                     <div className="sm:col-span-2">
@@ -1720,12 +2365,219 @@ ${clinicProfileJson}`;
                     className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
                   >
                     {savingProfile && <Loader2 className="w-4 h-4 animate-spin" />}
-                    <span>Save Clinic Settings</span>
+                    <span>Save Clinic Details</span>
                   </button>
                 </form>
               </section>
 
+              {/* Persistent Clinic Knowledge Base (Synced to localStorage + Supabase & AI Receptionist) */}
+              <section className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8">
+                <div className="pb-4 border-b border-slate-100">
+                  <h2 className="font-display text-lg font-bold text-slate-900">
+                    Persistent Clinic Knowledge Base
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-500 leading-relaxed">
+                    Saved automatically to your clinic workspace and fed directly into the 24/7 Web
+                    AI Receptionist. Never resets on page reload.
+                  </p>
+                </div>
+
+                <form onSubmit={handleSaveKnowledgeBase} className="mt-6 space-y-4">
+                  <div>
+                    <label
+                      htmlFor="settings-kb-services"
+                      className="block text-xs font-medium text-slate-700 mb-1"
+                    >
+                      Custom Clinic Services (comma-separated)
+                    </label>
+                    <input
+                      id="settings-kb-services"
+                      type="text"
+                      value={kbServicesText}
+                      onChange={(e) => setKbServicesText(e.target.value)}
+                      className="w-full h-11 px-3.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-teal-700 focus:ring-2 focus:ring-teal-700/15"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="settings-kb-visits"
+                      className="block text-xs font-medium text-slate-700 mb-1"
+                    >
+                      Visit Types (comma-separated)
+                    </label>
+                    <input
+                      id="settings-kb-visits"
+                      type="text"
+                      value={kbVisitTypesText}
+                      onChange={(e) => setKbVisitTypesText(e.target.value)}
+                      className="w-full h-11 px-3.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-teal-700 focus:ring-2 focus:ring-teal-700/15"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="settings-kb-previsit"
+                      className="block text-xs font-medium text-slate-700 mb-1"
+                    >
+                      Pre-Visit Patient Instructions
+                    </label>
+                    <textarea
+                      id="settings-kb-previsit"
+                      rows={3}
+                      value={kbPreVisit}
+                      onChange={(e) => setKbPreVisit(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-teal-700 focus:ring-2 focus:ring-teal-700/15 resize-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="settings-kb-insurance"
+                      className="block text-xs font-medium text-slate-700 mb-1"
+                    >
+                      Payment Modes &amp; Insurance / Cashless Notes
+                    </label>
+                    <textarea
+                      id="settings-kb-insurance"
+                      rows={2}
+                      value={kbInsurance}
+                      onChange={(e) => setKbInsurance(e.target.value)}
+                      placeholder="e.g., UPI, Card & Cash accepted at reception. Reimbursement bills provided."
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg placeholder:text-slate-400 focus:outline-none focus:border-teal-700 focus:ring-2 focus:ring-teal-700/15 resize-none"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-3 pt-1">
+                    <button
+                      type="submit"
+                      disabled={savingKb}
+                      className="inline-flex items-center gap-1.5 px-5 py-2.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      {savingKb && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>Save Knowledge Base</span>
+                    </button>
+                    {kbSavedNotice && (
+                      <span className="inline-flex items-center gap-1 text-xs font-medium text-teal-800">
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Persisted &amp; synced to AI Receptionist</span>
+                      </span>
+                    )}
+                  </div>
+                </form>
+              </section>
+
+              {/* Custom Domain Settings (Pro+ Entitlement) */}
+              <section className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-100">
+                  <div>
+                    <h2 className="font-display text-lg font-bold text-slate-900">
+                      Custom Clinic Domain
+                    </h2>
+                    <p className="mt-1 text-xs text-slate-500">
+                      Serve your clinic website on your own domain (e.g.,{' '}
+                      <span className="font-mono text-slate-700">clinic.drsharma.in</span>).
+                    </p>
+                  </div>
+                  <span className="text-xs font-semibold text-teal-800">
+                    {hasCustomDomainEntitlement ? 'Unlocked (Pro+)' : 'Pro & Elite Feature'}
+                  </span>
+                </div>
+
+                {!hasCustomDomainEntitlement ? (
+                  <div className="mt-5 p-4 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div className="flex items-start gap-3">
+                      <Lock className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        Custom domains are available on <strong>Pro</strong> and{' '}
+                        <strong>Elite</strong> plans. Upgrade to connect your clinic&apos;s own
+                        branded web address with automatic SSL.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={Boolean(updatingPlan)}
+                      onClick={() => void handleSelectPlan('pro')}
+                      className="px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Switch to Pro Plan
+                    </button>
+                  </div>
+                ) : (
+                  <form onSubmit={handleSaveCustomDomain} className="mt-5 space-y-4">
+                    <div>
+                      <label
+                        htmlFor="settings-custom-domain"
+                        className="block text-xs font-medium text-slate-700 mb-1"
+                      >
+                        Primary Clinic Domain (without https://)
+                      </label>
+                      <input
+                        id="settings-custom-domain"
+                        type="text"
+                        value={customDomainInput}
+                        onChange={(e) => setCustomDomainInput(e.target.value)}
+                        placeholder="clinic.drsharma.in"
+                        className="w-full h-11 px-3.5 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:border-teal-700 focus:ring-2 focus:ring-teal-700/15"
+                      />
+                    </div>
+
+                    <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 space-y-1">
+                      <p className="font-semibold text-slate-800">DNS Configuration Record</p>
+                      <p className="font-mono text-[11px] text-slate-700">
+                        Type: CNAME · Host: {customDomainInput.trim() || 'clinic'} · Value:
+                        cname.cliniva.app
+                      </p>
+                    </div>
+
+                    {customDomainNotice && (
+                      <div
+                        role="status"
+                        className={`flex items-center gap-2 p-3 rounded-lg text-xs border ${
+                          customDomainNotice.type === 'success'
+                            ? 'bg-teal-50 border-teal-200 text-teal-900'
+                            : 'bg-red-50 border-red-200 text-red-800'
+                        }`}
+                      >
+                        {customDomainNotice.type === 'success' ? (
+                          <Check className="w-4 h-4 text-teal-700 shrink-0" />
+                        ) : (
+                          <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                        )}
+                        <span>{customDomainNotice.text}</span>
+                      </div>
+                    )}
+
+                    <button
+                      type="submit"
+                      disabled={savingCustomDomain}
+                      className="inline-flex items-center gap-1.5 px-5 py-2.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      {savingCustomDomain && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>Save Custom Domain</span>
+                    </button>
+                  </form>
+                )}
+              </section>
+                </div>
+              )}
+
+              {settingsSubTab === 'team' && (
+                <TeamDoctorsSection
+                  tenant={tenant}
+                  planTier={entitlement.plan_tier}
+                  teamDoctors={teamDoctors}
+                  staffMembers={staffMembers}
+                  onAddTeamDoctor={onAddTeamDoctor}
+                  onUpdateTeamDoctor={onUpdateTeamDoctor}
+                  onUpdateStaffMembers={onUpdateStaffMembers}
+                  onOpenPublicProfile={onOpenPublicProfile}
+                  onUpgradePlan={handleSelectPlan}
+                />
+              )}
+
               {/* Subscription Plan & Tenant Entitlements */}
+              {settingsSubTab === 'plan' && (
               <section className="space-y-6">
                 <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
                   <div>
@@ -1846,6 +2698,7 @@ ${clinicProfileJson}`;
                   })}
                 </div>
               </section>
+              )}
             </div>
           )}
         </main>
@@ -1858,6 +2711,143 @@ ${clinicProfileJson}`;
         doctorProfile={doctorProfile}
         publicUrl={fullProfileUrl}
         onClose={() => setQrModalOpen(false)}
+      />
+
+      {/* Walk-In Patient Entry Modal */}
+      {walkInModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="walkin-modal-title"
+        >
+          <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-teal-50 text-teal-800 border border-teal-200 flex items-center justify-center shrink-0">
+                  <UserPlus className="w-4 h-4" />
+                </div>
+                <div>
+                  <h2 id="walkin-modal-title" className="font-display text-base font-bold text-slate-900">
+                    Add Walk-In Patient
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Assigns the next sequential token for today ({todayIso})
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWalkInModalOpen(false)}
+                aria-label="Close walk-in modal"
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg transition-colors cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateWalkIn} className="p-6 space-y-4">
+              <div>
+                <label
+                  htmlFor="walkin-patient-name"
+                  className="block text-sm font-medium text-slate-700 mb-1.5"
+                >
+                  Patient Full Name
+                </label>
+                <input
+                  id="walkin-patient-name"
+                  type="text"
+                  required
+                  autoFocus
+                  value={walkInName}
+                  onChange={(e) => setWalkInName(e.target.value)}
+                  placeholder="e.g., Rohan Kulkarni"
+                  className="w-full h-11 px-3.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-teal-700 focus:ring-2 focus:ring-teal-700/15"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="walkin-patient-phone"
+                  className="block text-sm font-medium text-slate-700 mb-1.5"
+                >
+                  10-Digit Mobile Number
+                </label>
+                <input
+                  id="walkin-patient-phone"
+                  type="tel"
+                  inputMode="numeric"
+                  required
+                  value={walkInPhone}
+                  onChange={(e) => setWalkInPhone(e.target.value)}
+                  placeholder="e.g., 9876543210"
+                  className="w-full h-11 px-3.5 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:border-teal-700 focus:ring-2 focus:ring-teal-700/15"
+                />
+              </div>
+
+              <div>
+                <span className="block text-sm font-medium text-slate-700 mb-1.5">Visit Type</span>
+                <div className="grid grid-cols-2 gap-2.5">
+                  {(['Walk-In Consultation', 'Follow-Up'] as const).map((typeOption) => {
+                    const selected = walkInVisitType === typeOption;
+                    return (
+                      <button
+                        key={typeOption}
+                        type="button"
+                        onClick={() => setWalkInVisitType(typeOption)}
+                        className={`px-3 py-2.5 text-xs font-medium rounded-lg border text-center transition-colors cursor-pointer ${
+                          selected
+                            ? 'bg-teal-700 text-white border-teal-700'
+                            : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                        }`}
+                      >
+                        {typeOption}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {walkInError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800"
+                >
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <span>{walkInError}</span>
+                </div>
+              )}
+
+              <div className="pt-2 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setWalkInModalOpen(false)}
+                  className="px-4 py-2.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-lg transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={walkInSubmitting}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
+                >
+                  {walkInSubmitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>Assign Token &amp; Add to Queue</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Digital PDF Payment Receipt & Google Review Booster Modal */}
+      <PaymentReceiptModal
+        isOpen={Boolean(receiptAppointment)}
+        appointment={receiptAppointment}
+        tenant={tenant}
+        doctorProfile={doctorProfile}
+        onClose={() => setReceiptAppointment(null)}
+        onSaveReceipt={handleSaveReceipt}
       />
     </div>
   );
